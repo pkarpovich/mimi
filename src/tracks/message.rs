@@ -179,11 +179,10 @@ fn samples(bytes: &[u8]) -> Option<Vec<f32>> {
     if !bytes.len().is_multiple_of(4) {
         return None;
     }
-    let mut samples = Vec::with_capacity(bytes.len() / 4);
-    for sample in bytes.chunks_exact(4) {
-        samples.push(f32::from_le_bytes([
-            sample[0], sample[1], sample[2], sample[3],
-        ]));
+    let (words, _) = bytes.as_chunks::<4>();
+    let mut samples = Vec::with_capacity(words.len());
+    for word in words {
+        samples.push(f32::from_le_bytes(*word));
     }
     Some(samples)
 }
@@ -193,9 +192,10 @@ fn decode_base64(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(4) {
         return None;
     }
-    let groups = text.len() / 4;
+    let (quads, _) = text.as_chunks::<4>();
+    let groups = quads.len();
     let mut bytes = Vec::with_capacity(groups * 3);
-    for (index, group) in text.chunks_exact(4).enumerate() {
+    for (index, group) in quads.iter().enumerate() {
         let padding = match (group[2], group[3]) {
             (b'=', b'=') => 2,
             (_, b'=') => 1,
