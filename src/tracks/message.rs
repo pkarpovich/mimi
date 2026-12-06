@@ -61,7 +61,7 @@ impl fmt::Display for Reason {
             Reason::Length => "a pcm block that is not whole 4-byte samples",
             Reason::Position => "a pcm block at a position past what a frame count can hold",
             Reason::Epoch => "a pcm block before any epoch",
-            Reason::Gap => "a pcm block more than an hour past the end of its track",
+            Reason::Gap => "a pcm block more than twelve hours past the end of its track",
             Reason::Directory => "a pcm block for a session whose tracks folder is not usable",
         };
         formatter.write_str(text)

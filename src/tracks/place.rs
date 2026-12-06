@@ -1,7 +1,7 @@
 use super::message::RATE;
 
 /// MAX_GAP is the longest silence, in frames, one block may ask a track to fill in.
-pub const MAX_GAP: i64 = 3600 * RATE as i64;
+pub const MAX_GAP: i64 = 12 * 3600 * RATE as i64;
 
 const MAX_FILE_NAME: usize = 64;
 
@@ -110,7 +110,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gap_of_exactly_an_hour_is_filled_and_a_longer_one_is_refused() {
+    fn a_gap_of_exactly_the_limit_is_filled_and_a_longer_one_is_refused() {
         assert_eq!(
             place(Some(0), MAX_GAP, 4800),
             Placement::Append {
