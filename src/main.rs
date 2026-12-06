@@ -16,6 +16,7 @@ mod remux;
 mod service;
 mod session;
 mod sink;
+mod tracks;
 mod window;
 mod writer;
 

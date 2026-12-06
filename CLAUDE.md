@@ -23,6 +23,9 @@ src/writer.rs           ExtAudioFile ADTS AAC writer, stereo fold, resampling   
 src/remux.rs            ADTS -> m4a packet copy at completion
 src/sink.rs             Sink trait, local-folder implementation, sidecar JSON
 src/hook.rs             completion-hook thread: sidecar ledger, shell run, retry
+src/tracks/mod.rs       participant tracks: the thread that owns one mono file per page track
+src/tracks/message.rs   pure parsing of what the meeting page posts, base64, refusal throttle
+src/tracks/place.rs     pure placement of a block on its track, the session timeline, file names
 src/executable.rs       the running binary's identity, and the watch that retires the daemon when it is swapped
 src/service.rs          launchd agent install/uninstall
 src/instance.rs         the advisory single-instance lock
@@ -123,6 +126,16 @@ The resolved path is then walked to the root, because judging the leaf alone jud
 **The child is its own process group and is killed as one.** `Command::process_group(0)` makes it the group leader, and on the timeout - or on shutdown - `macos::kill_process_group` sends `SIGKILL` to the group, then the child is reaped. Killing the `sh` alone would leave whatever it spawned running, so the test that covers the timeout runs `sleep 31337 & sleep 31337` and asserts through `pgrep` that neither process is left behind. The wrapper lives in `src/macos/mod.rs` next to `user_id()` so `src/hook.rs` stays free of `unsafe`.
 
 **Shutdown drops the queue, not the work.** `ShellRunner` watches the same `Shutdown` flag inside its poll loop, so the join in `main` is bounded by one 200 ms tick rather than by `on_complete_timeout_seconds`. Nothing is flushed on the way out: every job that was not marked done is still `pending` on disk, and the next start's scan finds it.
+
+## Participant tracks are laid on the session's timeline, not the page's
+
+A meeting page posts each remote participant's audio as `pcm` blocks whose `pos` counts frames at 48 kHz from the page's own `epoch`. `tracks` turns that into frames from the session's `started_at` by one shift, `(epoch - started_at) * 48`, recomputed whenever either changes. A page that reloads mid-meeting announces a new epoch and its new positions land on the same session scale instead of restarting at zero, which would otherwise be dropped as overlap.
+
+The page sends no silence. A gap between blocks of one track is filled with zeros up to an hour; a block further out than that is refused rather than honoured, because a bogus `pos` would otherwise encode an hour of AAC per message. A block that reaches back over what a track has already written keeps only its new frames.
+
+`begin` runs for every session, the ones a native application started included, so the `<stem>.tracks` folder is created on the first accepted block and never in `begin`: a session that received no participant audio leaves no folder and lists nobody. Each track is claimed with `create_new` at `RECORDING_MODE` before `ExtAudioFile` opens it with `EraseFile`, which keeps that mode. Tracks are written as ADTS for the same reason the recording is - a crash leaves a file that plays - and remuxed to m4a in `finish`; a track whose file did not close is left out, and one whose remux failed is listed as the `.aac` it stayed.
+
+A track's file is mono at 48 kHz in both the client and the file format, set once at creation, so none of the generation and resampling machinery of the recording applies. The sidecar lists participants beside the recording, never in place of it: `file` and every rule of the completion hook are untouched, and the hook command is not handed the tracks.
 
 ## The agent runs the executable inside the bundle
 
