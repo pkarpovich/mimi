@@ -20,6 +20,7 @@ use crate::activity::ActivityEvent;
 use crate::identity;
 use crate::macos::menu;
 use crate::provider::{self, Claim, Provider, UserAgent};
+use crate::tracks::Messages;
 
 const STORE: [u8; 16] = [
     0x7E, 0xB3, 0x40, 0x4B, 0x2F, 0x2D, 0x4D, 0xC8, 0xA2, 0x24, 0x0B, 0xE3, 0x97, 0x1B, 0x67, 0xB0,
@@ -53,10 +54,10 @@ impl Drop for Remote {
 }
 
 /// Channels is where the window reports: session events to the run loop, page messages to
-/// whoever writes the participant tracks.
+/// the thread that writes the participant tracks.
 pub struct Channels {
     pub events: Sender<ActivityEvent>,
-    pub messages: Sender<String>,
+    pub messages: Messages,
 }
 
 /// Shell is the event loop the meeting window lives in.
@@ -178,7 +179,7 @@ fn build(
     provider: &'static dyn Provider,
     url: &Url,
     safari: &str,
-    messages: Sender<String>,
+    messages: Messages,
 ) -> Result<(Window, WebView), WindowError> {
     let window = WindowBuilder::new()
         .with_title(identity::NAME)
@@ -195,7 +196,7 @@ fn build(
             if !from_provider(provider, &request) {
                 return;
             }
-            let _ = messages.send(request.into_body());
+            messages.post(request.into_body());
         })
         .build(&window)?;
     Ok((window, webview))

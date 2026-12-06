@@ -233,6 +233,8 @@ fn run() -> ExitCode {
         }
     };
 
+    let tracks = tracks::spawn();
+    let messages = tracks.messages();
     let interval = Duration::from_millis(poll_interval_ms.into());
     let devices = Devices {
         input: None,
@@ -245,8 +247,6 @@ fn run() -> ExitCode {
         let events = events.clone();
         move || poller::poll(&CoreAudio::live(), interval, stopped, events)
     });
-    let (messages, received) = mpsc::channel::<String>();
-    thread::spawn(move || for _message in received {});
 
     let (shell, remote) = window::shell();
     let settings = Settings {
@@ -262,7 +262,15 @@ fn run() -> ExitCode {
             identity::NAME,
             format!("{}.aggregate", identity::IDENTIFIER),
         ));
-        session::run(settings, devices, &mut capture, &sink, incoming, &shutdown);
+        session::run(
+            settings,
+            devices,
+            &mut capture,
+            &sink,
+            &tracks,
+            incoming,
+            &shutdown,
+        );
         drop(sink);
         if let Some(hook) = hook {
             hook.join();

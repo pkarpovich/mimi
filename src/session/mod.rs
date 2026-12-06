@@ -20,6 +20,7 @@ use crate::capture::{
 };
 use crate::config::BundlePrefix;
 use crate::sink::{self, Recording, Sink};
+use crate::tracks::{TrackSession, Tracking};
 use crate::writer::{self, CHANNELS, Finished, Writer, WriterSettings, Written};
 
 const IDLE_TICK: Duration = Duration::from_millis(200);
@@ -125,6 +126,7 @@ pub fn run(
     devices: Devices,
     capture: &mut impl Capture,
     sink: &impl Sink,
+    tracks: &impl Tracking,
     events: Receiver<ActivityEvent>,
     shutdown: &Shutdown,
 ) {
@@ -161,7 +163,7 @@ pub fn run(
         for command in decider.observe(&event, now) {
             match command {
                 SessionCommand::Start(start) => {
-                    session = start_session(capture, &devices, &output, start.clone());
+                    session = start_session(capture, tracks, &devices, &output, start.clone());
                     recovery = match &session {
                         Some(_) => Recovery::None,
                         None => Recovery::Start(start),
@@ -169,7 +171,7 @@ pub fn run(
                 }
                 SessionCommand::Stop => {
                     recovery = Recovery::None;
-                    finish_session(capture, sink, &output, session.take());
+                    finish_session(capture, sink, tracks, &output, session.take());
                 }
             }
         }
@@ -194,15 +196,23 @@ pub fn run(
 
         if now >= recover_at {
             recover_at = now + RECOVERY;
-            recover(capture, &devices, &output, &mut session, &mut recovery);
+            recover(
+                capture,
+                tracks,
+                &devices,
+                &output,
+                &mut session,
+                &mut recovery,
+            );
         }
     }
 
-    finish_session(capture, sink, &output, session.take());
+    finish_session(capture, sink, tracks, &output, session.take());
 }
 
 fn start_session(
     capture: &mut impl Capture,
+    tracks: &impl Tracking,
     devices: &Devices,
     output: &Output,
     start: SessionStart,
@@ -256,6 +266,13 @@ fn start_session(
         capture.tracks(),
         partial.display()
     );
+    match sink::tracks_dir(&partial) {
+        Some(dir) => tracks.begin(TrackSession { dir, started_at }),
+        None => warn!(
+            "{} names no folder for participant tracks",
+            partial.display()
+        ),
+    }
     Some(Session {
         partial,
         started_at,
@@ -268,6 +285,7 @@ fn start_session(
 fn finish_session(
     capture: &mut impl Capture,
     sink: &impl Sink,
+    tracks: &impl Tracking,
     output: &Output,
     session: Option<Session>,
 ) {
@@ -315,7 +333,7 @@ fn finish_session(
         failed_device_changes: failed,
         verdict,
         written,
-        participants: Vec::new(),
+        participants: tracks.finish(),
     };
     let Err(failure) = sink.accept(recording) else {
         info!("session ended after {succeeded} rebuilds and {failed} exhausted ones");
@@ -326,6 +344,7 @@ fn finish_session(
 
 fn recover(
     capture: &mut impl Capture,
+    tracks: &impl Tracking,
     devices: &Devices,
     output: &Output,
     session: &mut Option<Session>,
@@ -334,7 +353,8 @@ fn recover(
     match recovery {
         Recovery::None => {}
         Recovery::Start(start) => {
-            let Some(started) = start_session(capture, devices, output, start.clone()) else {
+            let Some(started) = start_session(capture, tracks, devices, output, start.clone())
+            else {
                 return;
             };
             *session = Some(started);
@@ -381,6 +401,7 @@ mod tests {
     };
     use crate::capture::{CaptureError, Formats, Producer, TrackKind};
     use crate::sink::SinkError;
+    use crate::tracks::Participant;
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -532,6 +553,22 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeTracks {
+        begun: Mutex<Vec<TrackSession>>,
+        participants: Vec<Participant>,
+    }
+
+    impl Tracking for FakeTracks {
+        fn begin(&self, session: TrackSession) {
+            self.begun.lock().expect("the begun sessions").push(session);
+        }
+
+        fn finish(&self) -> Vec<Participant> {
+            self.participants.clone()
+        }
+    }
+
     struct FakeActivity {
         processes: Vec<Vec<AudioProcess>>,
         devices: Vec<Devices>,
@@ -653,6 +690,17 @@ mod tests {
         };
         let mut capture = FakeCapture::new(None);
         let sink = FakeSink::default();
+        let participant = Participant {
+            track: "101334367".to_owned(),
+            name: Some("Ann".to_owned()),
+            file: "101334367.m4a".to_owned(),
+            offset_ms: 1000,
+            seconds: 2.0,
+        };
+        let tracks = FakeTracks {
+            begun: Mutex::new(Vec::new()),
+            participants: vec![participant.clone()],
+        };
         let shutdown = Shutdown::new();
         let (events, incoming) = mpsc::channel();
         let (stop, stopped) = mpsc::channel();
@@ -665,6 +713,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &tracks,
                     incoming,
                     &shutdown,
                 );
@@ -719,7 +768,20 @@ mod tests {
             Written::Whole,
             "a session whose writer never failed says so in the sidecar"
         );
-        assert!(participants.is_empty());
+        assert_eq!(
+            participants,
+            &vec![participant],
+            "what the tracks list at the end reaches the sink"
+        );
+        let begun = tracks.begun.lock().expect("the begun sessions").clone();
+        assert_eq!(
+            begun,
+            vec![TrackSession {
+                dir: sink::tracks_dir(partial).expect("a partial names its tracks folder"),
+                started_at: *started_at,
+            }],
+            "a session that started tells the tracks where its folder is and when it began"
+        );
 
         assert_eq!(capture.starts.load(Ordering::Relaxed), 1);
         assert_eq!(capture.stops, 1);
@@ -753,6 +815,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &FakeTracks::default(),
                     incoming,
                     &shutdown,
                 );
@@ -797,6 +860,7 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
+            &FakeTracks::default(),
             incoming,
             &shutdown,
         );
@@ -829,6 +893,7 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
+            &FakeTracks::default(),
             incoming,
             &shutdown,
         );
@@ -862,6 +927,7 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
+            &FakeTracks::default(),
             incoming,
             &shutdown,
         );
@@ -894,6 +960,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &FakeTracks::default(),
                     incoming,
                     &shutdown,
                 );
@@ -946,6 +1013,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &FakeTracks::default(),
                     incoming,
                     &shutdown,
                 );
@@ -994,6 +1062,7 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
+            &FakeTracks::default(),
             incoming,
             &shutdown,
         );
@@ -1026,6 +1095,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &FakeTracks::default(),
                     incoming,
                     &shutdown,
                 );
@@ -1071,6 +1141,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &FakeTracks::default(),
                     incoming,
                     &shutdown,
                 );
