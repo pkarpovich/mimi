@@ -12,6 +12,8 @@
 	<string>__VERSION__</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>mimi records your microphone while a meeting application is using it.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>mimi shows your camera to the meeting open in its window.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>mimi records the audio of the other meeting participants.</string>
 </dict>

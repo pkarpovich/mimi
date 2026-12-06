@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
+use crate::identity;
 use crate::macos::{self, Lock};
 
 #[derive(Debug, thiserror::Error)]
@@ -36,7 +37,7 @@ pub struct Guard {
 pub fn lock_path(home: &Path) -> PathBuf {
     home.join("Library")
         .join("Application Support")
-        .join("mimi")
+        .join(identity::NAME)
         .join("instance.lock")
 }
 
@@ -97,7 +98,9 @@ mod tests {
         let path = lock_path(Path::new("/Users/tester"));
         assert_eq!(
             path,
-            Path::new("/Users/tester/Library/Application Support/mimi/instance.lock")
+            Path::new("/Users/tester/Library/Application Support")
+                .join(identity::NAME)
+                .join("instance.lock")
         );
     }
 

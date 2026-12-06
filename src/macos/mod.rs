@@ -1,4 +1,5 @@
 pub mod audiofile;
+pub mod menu;
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::io;

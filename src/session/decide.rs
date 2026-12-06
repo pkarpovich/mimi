@@ -4,6 +4,7 @@ use objc2_core_audio::AudioObjectID;
 
 use crate::activity::{ActivityEvent, AudioProcess, BundleId};
 use crate::config::BundlePrefix;
+use crate::identity;
 
 /// SessionStart carries what a starting session knows about the process that triggered it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,11 +27,18 @@ enum State {
     PendingStop { since: Instant },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Window {
+    Open,
+    Closed,
+}
+
 /// Decider turns activity events into session start and stop commands.
 pub struct Decider {
     prefixes: Vec<BundlePrefix>,
     grace: Duration,
     holders: Vec<AudioObjectID>,
+    window: Window,
     state: State,
 }
 
@@ -40,6 +48,7 @@ impl Decider {
             prefixes,
             grace,
             holders: Vec::new(),
+            window: Window::Closed,
             state: State::Idle,
         }
     }
@@ -56,9 +65,44 @@ impl Decider {
             ActivityEvent::InputTaken(process) => self.take(process, &mut commands),
             ActivityEvent::InputReleased(process) => self.release(process, now),
             ActivityEvent::DevicesChanged(_) => {}
+            ActivityEvent::WindowOpened { provider } => self.open(provider, &mut commands),
+            ActivityEvent::WindowClosed => {
+                self.window = Window::Closed;
+                self.settle(now);
+            }
             ActivityEvent::Tick => {}
         }
         commands
+    }
+
+    fn open(&mut self, provider: &str, commands: &mut Vec<SessionCommand>) {
+        self.window = Window::Open;
+        match self.state {
+            State::Recording => {}
+            State::PendingStop { since: _ } => self.state = State::Recording,
+            State::Idle => {
+                self.state = State::Recording;
+                commands.push(SessionCommand::Start(SessionStart {
+                    bundle_id: BundleId::new(identity::IDENTIFIER),
+                    label: provider.to_owned(),
+                }));
+            }
+        }
+    }
+
+    fn settle(&mut self, now: Instant) {
+        if !self.holders.is_empty() {
+            return;
+        }
+        match self.window {
+            Window::Open => return,
+            Window::Closed => {}
+        }
+        match self.state {
+            State::Idle => {}
+            State::PendingStop { since: _ } => {}
+            State::Recording => self.state = State::PendingStop { since: now },
+        }
     }
 
     fn grace_elapsed(&self, now: Instant) -> bool {
@@ -114,14 +158,7 @@ impl Decider {
             kept.push(*held);
         }
         self.holders = kept;
-        if !self.holders.is_empty() {
-            return;
-        }
-        match self.state {
-            State::Idle => {}
-            State::PendingStop { since: _ } => {}
-            State::Recording => self.state = State::PendingStop { since: now },
-        }
+        self.settle(now);
     }
 }
 
@@ -439,6 +476,85 @@ mod tests {
         decider.observe(&released(1, "us.zoom.xos"), now);
         assert_eq!(
             decider.observe(&ActivityEvent::Tick, now + GRACE),
+            vec![SessionCommand::Stop]
+        );
+    }
+
+    fn opened() -> ActivityEvent {
+        ActivityEvent::WindowOpened { provider: "meet" }
+    }
+
+    #[test]
+    fn an_opened_window_starts_a_session_named_after_its_provider() {
+        let mut decider = decider();
+        assert_eq!(
+            decider.observe(&opened(), Instant::now()),
+            vec![start(identity::IDENTIFIER, "meet")]
+        );
+    }
+
+    #[test]
+    fn a_closed_window_stops_the_session_after_the_grace() {
+        let mut decider = decider();
+        let now = Instant::now();
+        decider.observe(&opened(), now);
+        assert_eq!(
+            decider.observe(&ActivityEvent::WindowClosed, now),
+            Vec::new()
+        );
+        assert_eq!(
+            decider.observe(&ActivityEvent::Tick, now + GRACE - Duration::from_secs(1)),
+            Vec::new()
+        );
+        assert_eq!(
+            decider.observe(&ActivityEvent::Tick, now + GRACE),
+            vec![SessionCommand::Stop]
+        );
+    }
+
+    #[test]
+    fn a_window_reopened_inside_the_grace_keeps_the_session() {
+        let mut decider = decider();
+        let now = Instant::now();
+        decider.observe(&opened(), now);
+        decider.observe(&ActivityEvent::WindowClosed, now);
+        assert_eq!(
+            decider.observe(&opened(), now + Duration::from_secs(5)),
+            Vec::new()
+        );
+        assert_eq!(
+            decider.observe(&ActivityEvent::Tick, now + GRACE * 4),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn an_open_window_holds_the_session_when_a_meeting_app_releases_the_microphone() {
+        let mut decider = decider();
+        let now = Instant::now();
+        decider.observe(&taken(1, "us.zoom.xos"), now);
+        assert_eq!(decider.observe(&opened(), now), Vec::new());
+        decider.observe(&released(1, "us.zoom.xos"), now);
+        assert_eq!(
+            decider.observe(&ActivityEvent::Tick, now + GRACE * 4),
+            Vec::new()
+        );
+    }
+
+    #[test]
+    fn a_meeting_app_holds_the_session_when_the_window_closes() {
+        let mut decider = decider();
+        let now = Instant::now();
+        decider.observe(&opened(), now);
+        decider.observe(&taken(1, "us.zoom.xos"), now);
+        decider.observe(&ActivityEvent::WindowClosed, now);
+        assert_eq!(
+            decider.observe(&ActivityEvent::Tick, now + GRACE * 4),
+            Vec::new()
+        );
+        decider.observe(&released(1, "us.zoom.xos"), now + GRACE * 4);
+        assert_eq!(
+            decider.observe(&ActivityEvent::Tick, now + GRACE * 5),
             vec![SessionCommand::Stop]
         );
     }

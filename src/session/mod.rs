@@ -176,6 +176,7 @@ pub fn run(
 
         match event {
             ActivityEvent::InputTaken(_) | ActivityEvent::InputReleased(_) => {}
+            ActivityEvent::WindowOpened { provider: _ } | ActivityEvent::WindowClosed => {}
             ActivityEvent::Tick => {}
             ActivityEvent::DevicesChanged(sampled) => {
                 devices = sampled;

@@ -10,6 +10,14 @@ run = "cargo clippy --all-targets -- -D warnings"
 [tasks.fmt]
 run = "cargo fmt --all"
 
+[tasks.preview]
+description = "Build Mimi Preview.app (ad hoc signed, its own bundle id) into target/release/bundle"
+run = "fish scripts/preview.fish"
+
+[tasks.install-preview]
+description = "Build Mimi Preview.app, copy it to /Applications and load its launchd agent"
+run = "fish scripts/preview.fish --install"
+
 [tasks.check]
 run = [
   "cargo fmt --all -- --check",

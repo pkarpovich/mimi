@@ -7,12 +7,14 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
+use crate::identity;
+
 const LAUNCHCTL: &str = "/bin/launchctl";
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const UNLOAD_POLL: Duration = Duration::from_millis(100);
 
 /// LABEL is the launchd label mimi's user agent is addressed by.
-pub const LABEL: &str = "dev.pkarpovich.mimi";
+pub const LABEL: &str = identity::IDENTIFIER;
 
 /// Layout is where the launchd agent and its logs live under a home directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +50,14 @@ pub fn layout(home: &Path) -> Layout {
             .join("Library")
             .join("LaunchAgents")
             .join(format!("{LABEL}.plist")),
-        out_log: home.join("Library").join("Logs").join("mimi.log"),
-        err_log: home.join("Library").join("Logs").join("mimi.err.log"),
+        out_log: home
+            .join("Library")
+            .join("Logs")
+            .join(format!("{}.log", identity::NAME)),
+        err_log: home
+            .join("Library")
+            .join("Logs")
+            .join(format!("{}.err.log", identity::NAME)),
     }
 }
 
@@ -252,10 +260,19 @@ mod tests {
         } = layout(&home());
         assert_eq!(
             agent,
-            home().join("Library/LaunchAgents/dev.pkarpovich.mimi.plist")
+            home().join(format!(
+                "Library/LaunchAgents/{}.plist",
+                identity::IDENTIFIER
+            ))
         );
-        assert_eq!(out_log, home().join("Library/Logs/mimi.log"));
-        assert_eq!(err_log, home().join("Library/Logs/mimi.err.log"));
+        assert_eq!(
+            out_log,
+            home().join(format!("Library/Logs/{}.log", identity::NAME))
+        );
+        assert_eq!(
+            err_log,
+            home().join(format!("Library/Logs/{}.err.log", identity::NAME))
+        );
     }
 
     #[test]
@@ -281,18 +298,21 @@ mod tests {
             rendered.contains("<string>/Users/pavel.karpovich/.cargo/bin/mimi</string>"),
             "{rendered}"
         );
-        assert!(
-            rendered.contains("<key>Label</key>\n\t<string>dev.pkarpovich.mimi</string>"),
-            "{rendered}"
+        let label = format!(
+            "<key>Label</key>\n\t<string>{}</string>",
+            identity::IDENTIFIER
         );
-        assert!(
-            rendered.contains("<string>/Users/pavel.karpovich/Library/Logs/mimi.log</string>"),
-            "{rendered}"
+        assert!(rendered.contains(&label), "{rendered}");
+        let out_log = format!(
+            "<string>/Users/pavel.karpovich/Library/Logs/{}.log</string>",
+            identity::NAME
         );
-        assert!(
-            rendered.contains("<string>/Users/pavel.karpovich/Library/Logs/mimi.err.log</string>"),
-            "{rendered}"
+        assert!(rendered.contains(&out_log), "{rendered}");
+        let err_log = format!(
+            "<string>/Users/pavel.karpovich/Library/Logs/{}.err.log</string>",
+            identity::NAME
         );
+        assert!(rendered.contains(&err_log), "{rendered}");
     }
 
     #[test]
@@ -326,8 +346,12 @@ mod tests {
             !rendered.contains("/Users/a&b/"),
             "no raw ampersand survives: {rendered}"
         );
+        let out_log = format!(
+            "<string>/Users/a&amp;b/Library/Logs/{}.log</string>",
+            identity::NAME
+        );
         assert!(
-            rendered.contains("<string>/Users/a&amp;b/Library/Logs/mimi.log</string>"),
+            rendered.contains(&out_log),
             "the log paths are escaped too: {rendered}"
         );
     }
@@ -335,7 +359,10 @@ mod tests {
     #[test]
     fn the_launchd_targets_name_the_user_domain_and_the_service_inside_it() {
         assert_eq!(domain_target(501), "gui/501");
-        assert_eq!(service_target(501), "gui/501/dev.pkarpovich.mimi");
+        assert_eq!(
+            service_target(501),
+            format!("gui/501/{}", identity::IDENTIFIER)
+        );
     }
 
     #[test]

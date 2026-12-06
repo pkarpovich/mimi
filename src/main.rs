@@ -8,12 +8,15 @@ mod capture;
 mod config;
 mod executable;
 mod hook;
+mod identity;
 mod instance;
 mod macos;
+mod provider;
 mod remux;
 mod service;
 mod session;
 mod sink;
+mod window;
 mod writer;
 
 use std::path::PathBuf;
@@ -33,9 +36,8 @@ use crate::executable::Executable;
 use crate::hook::HookSettings;
 use crate::session::{Settings, Shutdown};
 use crate::sink::LocalFolder;
+use crate::window::Channels;
 
-const AGGREGATE_NAME: &str = "mimi";
-const AGGREGATE_UID: &str = "dev.pkarpovich.mimi.aggregate";
 const HOOK_RETRY_BASE: Duration = Duration::from_secs(60);
 const HOOK_RETRY_CAP: Duration = Duration::from_secs(1800);
 const EXECUTABLE_POLL: Duration = Duration::from_secs(2);
@@ -236,33 +238,44 @@ fn run() -> ExitCode {
         output: None,
         sample_rate: None,
     };
-    let mut capture = Tap::new(CaptureConfig::new(AGGREGATE_NAME, AGGREGATE_UID));
     let (events, incoming) = mpsc::channel();
     let (stop, stopped) = mpsc::channel();
-    thread::spawn(move || poller::poll(&CoreAudio::live(), interval, stopped, events));
+    thread::spawn({
+        let events = events.clone();
+        move || poller::poll(&CoreAudio::live(), interval, stopped, events)
+    });
+    let (messages, received) = mpsc::channel::<String>();
+    thread::spawn(move || for _message in received {});
 
-    session::run(
-        Settings {
-            output_dir,
-            prefixes: meeting_bundle_prefixes,
-            sample_rate,
-            bit_rate,
-            grace: Duration::from_secs(stop_grace_seconds.into()),
-        },
-        devices,
-        &mut capture,
-        &sink,
-        incoming,
-        &shutdown,
-    );
+    let (shell, remote) = window::shell();
+    let settings = Settings {
+        output_dir,
+        prefixes: meeting_bundle_prefixes,
+        sample_rate,
+        bit_rate,
+        grace: Duration::from_secs(stop_grace_seconds.into()),
+    };
+    let sessions = thread::spawn(move || {
+        let _remote = remote;
+        let mut capture = Tap::new(CaptureConfig::new(
+            identity::NAME,
+            format!("{}.aggregate", identity::IDENTIFIER),
+        ));
+        session::run(settings, devices, &mut capture, &sink, incoming, &shutdown);
+        drop(sink);
+        if let Some(hook) = hook {
+            hook.join();
+        }
+    });
+    shell.run(Channels { events, messages });
 
-    drop(sink);
-    if let Some(hook) = hook {
-        hook.join();
-    }
+    let finished = sessions.join();
     drop(unwatch);
     drop(stop);
-    ExitCode::SUCCESS
+    match finished {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
 }
 
 fn install() -> ExitCode {
