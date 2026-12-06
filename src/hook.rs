@@ -712,6 +712,7 @@ mod tests {
     use crate::activity::BundleId;
     use crate::capture::Verdict;
     use crate::sink::{LocalFolder, Recording, Sink, file_stem};
+    use crate::tracks::Participant;
     use crate::writer::Written;
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -1392,6 +1393,13 @@ mod tests {
                 failed_device_changes: 0,
                 verdict: Verdict::AudioPresent,
                 written: Written::Whole,
+                participants: vec![Participant {
+                    track: "101334367".to_owned(),
+                    name: Some("Ann".to_owned()),
+                    file: "101334367.m4a".to_owned(),
+                    offset_ms: 18_800,
+                    seconds: 473.7,
+                }],
             })
             .expect("accept the recording");
 
@@ -1435,6 +1443,11 @@ mod tests {
                 "state": "done",
                 "at": delivered_at().to_rfc3339_opts(SecondsFormat::Secs, false),
             })
+        );
+        assert_eq!(
+            after["participants"][0]["file"],
+            format!("{stem}.tracks/101334367.m4a"),
+            "the participant tracks are listed beside the recording, not in place of it"
         );
         assert_eq!(job_for(&sidecar), None);
     }

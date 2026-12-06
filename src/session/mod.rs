@@ -315,6 +315,7 @@ fn finish_session(
         failed_device_changes: failed,
         verdict,
         written,
+        participants: Vec::new(),
     };
     let Err(failure) = sink.accept(recording) else {
         info!("session ended after {succeeded} rebuilds and {failed} exhausted ones");
@@ -691,6 +692,7 @@ mod tests {
             failed_device_changes,
             verdict,
             written,
+            participants,
         } = &accepted[0];
         assert!(
             partial.starts_with(dir.path()),
@@ -717,6 +719,7 @@ mod tests {
             Written::Whole,
             "a session whose writer never failed says so in the sidecar"
         );
+        assert!(participants.is_empty());
 
         assert_eq!(capture.starts.load(Ordering::Relaxed), 1);
         assert_eq!(capture.stops, 1);
