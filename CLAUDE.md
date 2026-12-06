@@ -6,6 +6,7 @@ Conventions this crate is built under. Everything here was established by measur
 
 ```
 src/main.rs             CLI entry: run | install | uninstall | --check-config
+src/identity.rs         the name and bundle identifier of the build channel: release or preview
 src/plist.rs            Info.plist template rendering (reached by build.rs through include!)
 src/config.rs           TOML config, defaults, validation
 src/activity/mod.rs     ActivitySource and DeviceSource traits, AudioProcess, ActivityEvent
@@ -23,6 +24,10 @@ src/writer.rs           ExtAudioFile ADTS AAC writer, stereo fold, resampling   
 src/remux.rs            ADTS -> m4a packet copy at completion
 src/sink.rs             Sink trait, local-folder implementation, sidecar JSON
 src/hook.rs             completion-hook thread: sidecar ledger, shell run, retry
+src/window.rs           the meeting window: event loop, link handling, the page's message channel
+src/provider/mod.rs     Provider trait, the list of providers, which one claims a link
+src/provider/meet.rs    Google Meet: the links it claims, its user agent
+src/provider/meet.js    the script injected into Meet pages, one audio track per remote participant
 src/tracks/mod.rs       participant tracks: the thread that owns one mono file per page track
 src/tracks/message.rs   pure parsing of what the meeting page posts, base64, refusal throttle
 src/tracks/place.rs     pure placement of a block on its track, the session timeline, file names
@@ -31,11 +36,12 @@ src/service.rs          launchd agent install/uninstall
 src/instance.rs         the advisory single-instance lock
 src/macos/mod.rs        raw Core Audio property helpers                              (unsafe)
 src/macos/audiofile.rs  AudioFile open/create/packet copy for the remux              (unsafe)
+src/macos/menu.rs       the application menu the meeting window needs                (unsafe)
 ```
 
 ## Unsafe containment
 
-`unsafe` lives in exactly three places: `src/macos/`, `src/capture/tap.rs` and `src/writer.rs` - the code that touches Core Audio and AudioToolbox directly. Nothing above them sees a raw pointer. The check is a grep, and it is part of the definition of done:
+`unsafe` lives in exactly three places: `src/macos/`, `src/capture/tap.rs` and `src/writer.rs` - the code that touches Core Audio, AudioToolbox and AppKit directly. Nothing above them sees a raw pointer. The check is a grep, and it is part of the definition of done:
 
 ```sh
 ! grep -rn 'unsafe' src --include='*.rs' | grep -vE '^src/(macos/|capture/tap\.rs|writer\.rs)'
@@ -126,6 +132,32 @@ The resolved path is then walked to the root, because judging the leaf alone jud
 **The child is its own process group and is killed as one.** `Command::process_group(0)` makes it the group leader, and on the timeout - or on shutdown - `macos::kill_process_group` sends `SIGKILL` to the group, then the child is reaped. Killing the `sh` alone would leave whatever it spawned running, so the test that covers the timeout runs `sleep 31337 & sleep 31337` and asserts through `pgrep` that neither process is left behind. The wrapper lives in `src/macos/mod.rs` next to `user_id()` so `src/hook.rs` stays free of `unsafe`.
 
 **Shutdown drops the queue, not the work.** `ShellRunner` watches the same `Shutdown` flag inside its poll loop, so the join in `main` is bounded by one 200 ms tick rather than by `on_complete_timeout_seconds`. Nothing is flushed on the way out: every job that was not marked done is still `pending` on disk, and the next start's scan finds it.
+
+## The meeting window is a second microphone holder
+
+mimi is also a browser for meetings. The bundle declares the `http` and `https` schemes, so a link router can send meeting links to it, and macOS hands such a link to the daemon that is already running. Measured with the launchd-started preview: `open -a "Mimi Preview" <link>` reaches the running process as tao's `Event::Opened`, and no second copy starts. The link opens in a `wry` window on WebKit, and the page's script takes one audio track per remote participant.
+
+The window does not replace the recording, it starts it. `window` sends `WindowOpened` and `WindowClosed` into the same channel the poller writes to, and `Decider` counts the open window as one more holder: it starts a session, keeps it while a native meeting application comes and goes, and closing it ends the session through the same grace period. The allow-list cannot do this job. Measured in a live Meet call: the process that holds the microphone for a WebKit window is `com.apple.WebKit.GPU`, which is the name Safari's own meetings carry too, so no prefix tells mimi's window from Safari.
+
+The session runs while the window is open, not while the page says a call is on. The stereo recording is the safety net for the participant tracks, and a safety net that waits for a signal from the injected script fails together with it.
+
+`session::run` has its own thread and the main thread runs the event loop, because AppKit accepts nothing else. That split is also what keeps the window alive on a first run. Measured: with the microphone prompt unanswered the session thread sits inside `AudioDeviceCreateIOProcIDWithBlock` for as long as the prompt is on screen. On the main thread that wait would freeze the window the user needs to answer the page's own prompts. The session thread owns a `Remote`, and dropping it - at the end of the run loop or in a panic - ends the event loop, so the process never outlives its session loop as a window with nothing behind it.
+
+A provider is a trait, `provider::Provider`: the links it claims, the user agent it needs, the script for its pages. Adding a service is one implementation and one entry in `providers()`. A link no provider claims is logged and dropped. It is not passed on to the default browser, because the user's link router may be what sent it here, and passing it on is a loop.
+
+The rest of the window's shape is measured or forced, not chosen:
+
+- The user agent is Safari's, with the version of the installed Safari. Google's sign-in works in the window with it (measured), and Meet serves the client whose audio the script was written against.
+- The site store has a fixed identifier, so a sign-in survives restarts. WebKit keeps the store per bundle, so the preview has its own sign-in.
+- The script goes into every frame, and so does the message handler. `window::from_provider` therefore accepts a message only from a frame whose address the provider claims: an advertising frame inside the page can post, and its posts are dropped.
+- tao installs no menu, and without an Edit menu Cmd-C and Cmd-V never reach a sign-in form. `macos::menu` installs one. It has no Quit item: terminating the application would end the daemon in the middle of a session.
+- The application is an accessory while no window is open and a regular application while one is, so the meeting has a Dock icon and the idle daemon does not.
+
+## The preview channel
+
+`cargo build --features preview` builds the same daemon as another application. `identity::NAME` and `identity::IDENTIFIER` change, and everything that has to be unique on a machine follows from those two: the instance lock, `~/.config/mimi-preview/config.toml`, the log files, the aggregate device's name and UID, the launchd label and the bundle identifier. `scripts/preview.fish --install` assembles `Mimi Preview.app` through `scripts/bundle.sh --preview`, signs it ad hoc, copies it to `/Applications` and loads its agent. The released `Mimi.app` is not touched and keeps running.
+
+Two things follow from running both. The preview needs a configuration of its own: with the defaults its `meeting_bundle_prefixes` are the release daemon's, and one native meeting is recorded twice. And the ad hoc signature changes with every build, so macOS asks for the microphone, the audio capture and the camera again after each install.
 
 ## Participant tracks are laid on the session's timeline, not the page's
 
