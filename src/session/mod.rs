@@ -194,6 +194,12 @@ pub fn run(
             }
         }
 
+        if session.is_some()
+            && let Some(rate) = capture.refresh()
+        {
+            info!("capture now delivers at {rate} Hz on the same devices");
+        }
+
         if now >= recover_at {
             recover_at = now + RECOVERY;
             recover(
@@ -437,6 +443,7 @@ mod tests {
         failure: Option<(CaptureError, usize)>,
         start_failure: Option<(CaptureError, usize)>,
         attempts: Arc<AtomicUsize>,
+        refreshes: Arc<AtomicUsize>,
     }
 
     impl FakeCapture {
@@ -449,6 +456,7 @@ mod tests {
                 failure: failure.map(|failure| (failure, usize::MAX)),
                 start_failure: None,
                 attempts: Arc::new(AtomicUsize::new(0)),
+                refreshes: Arc::new(AtomicUsize::new(0)),
             }
         }
 
@@ -513,6 +521,11 @@ mod tests {
             };
             self.rebuilds.failed += 1;
             Err(failure)
+        }
+
+        fn refresh(&mut self) -> Option<f64> {
+            self.refreshes.fetch_add(1, Ordering::Relaxed);
+            None
         }
 
         fn sample_rate(&self) -> Option<f64> {
@@ -785,6 +798,10 @@ mod tests {
 
         assert_eq!(capture.starts.load(Ordering::Relaxed), 1);
         assert_eq!(capture.stops, 1);
+        assert!(
+            capture.refreshes.load(Ordering::Relaxed) > 0,
+            "a running session keeps asking capture whether its delivered rate moved"
+        );
         assert_eq!(
             capture.rebuilt,
             vec![devices("20-F4-D4-60-E4-29:input")],
@@ -937,6 +954,11 @@ mod tests {
         assert!(
             !recording_in_progress(&dir.path()),
             "a capture that never started leaves no file behind"
+        );
+        assert_eq!(
+            capture.refreshes.load(Ordering::Relaxed),
+            0,
+            "with no session open there is no delivered rate to ask about"
         );
     }
 

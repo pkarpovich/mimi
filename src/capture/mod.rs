@@ -71,6 +71,8 @@ pub trait Capture {
     fn start(&mut self, devices: &Devices, producer: Producer) -> Result<(), CaptureError>;
     fn stop(&mut self);
     fn rebuild(&mut self, devices: &Devices) -> Result<(), CaptureError>;
+    /// refresh answers the new rate when the running capture began to deliver at another one.
+    fn refresh(&mut self) -> Option<f64>;
     fn sample_rate(&self) -> Option<f64>;
     fn tracks(&self) -> &[TrackKind];
     fn formats(&self) -> Formats;

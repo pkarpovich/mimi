@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::ffi::CStr;
 use std::ptr::NonNull;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use block2::RcBlock;
@@ -47,6 +49,8 @@ pub struct Tap {
     sample_rate: Option<f64>,
     tracks: Vec<TrackKind>,
     generation: u64,
+    live: Arc<AtomicU64>,
+    drifting: Option<f64>,
     formats: Formats,
     built: Option<Devices>,
     rebuilds: Rebuilds,
@@ -64,6 +68,8 @@ impl Tap {
             sample_rate: None,
             tracks: Vec::new(),
             generation: 0,
+            live: Arc::new(AtomicU64::new(0)),
+            drifting: None,
             formats: Formats::new(),
             built: None,
             rebuilds: Rebuilds::default(),
@@ -105,7 +111,9 @@ impl Tap {
         self.aggregate = Some(aggregate);
 
         self.generation += 1;
-        let io_proc = create_io_proc(aggregate, producer, self.generation)?;
+        self.live.store(self.generation, Ordering::Relaxed);
+        self.drifting = None;
+        let io_proc = create_io_proc(aggregate, producer, Arc::clone(&self.live))?;
         self.io_proc = io_proc;
 
         let status = unsafe { AudioDeviceStart(aggregate, io_proc) };
@@ -195,6 +203,34 @@ impl Capture for Tap {
             Io::Stopped => {}
         }
         Err(error)
+    }
+
+    fn refresh(&mut self) -> Option<f64> {
+        let aggregate = self.aggregate?;
+        let published = self.sample_rate?;
+        match self.io {
+            Io::Stopped => return None,
+            Io::Running => {}
+        }
+        let current = macos::read_scalar::<f64>(aggregate, kAudioDevicePropertyNominalSampleRate)?;
+        match drift(published, self.drifting, current) {
+            Drift::Steady => {
+                self.drifting = None;
+                None
+            }
+            Drift::Moving(rate) => {
+                self.drifting = Some(rate);
+                None
+            }
+            Drift::Arrived(rate) => {
+                self.drifting = None;
+                self.generation += 1;
+                self.formats.publish(self.generation, rate);
+                self.live.store(self.generation, Ordering::Relaxed);
+                self.sample_rate = Some(rate);
+                Some(rate)
+            }
+        }
     }
 
     fn sample_rate(&self) -> Option<f64> {
@@ -300,6 +336,25 @@ pub fn settle(previous: Option<f64>, current: f64) -> Settle {
         return Settle::Settled(current);
     }
     Settle::Changing(current)
+}
+
+/// Drift answers whether a running capture still delivers at the rate it published.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Drift {
+    Steady,
+    Moving(f64),
+    Arrived(f64),
+}
+
+/// drift compares a reading taken while capture runs with the published rate and the reading before.
+pub fn drift(published: f64, previous: Option<f64>, current: f64) -> Drift {
+    if !current.is_finite() || current <= 0.0 || current == published {
+        return Drift::Steady;
+    }
+    match settle(previous, current) {
+        Settle::Settled(rate) => Drift::Arrived(rate),
+        Settle::Changing(rate) => Drift::Moving(rate),
+    }
 }
 
 fn settled_rate(aggregate: AudioObjectID) -> Option<f64> {
@@ -466,7 +521,7 @@ fn create_aggregate(
 fn create_io_proc(
     device: AudioObjectID,
     producer: Producer,
-    generation: u64,
+    generation: Arc<AtomicU64>,
 ) -> Result<AudioDeviceIOProcID, CaptureError> {
     let scratch = RefCell::new(Tracks::new(producer.frames_per_block()));
     let block = RcBlock::new(
@@ -485,7 +540,7 @@ fn create_io_proc(
                 system: tracks.system(),
                 frames,
                 host_time,
-                generation,
+                generation: generation.load(Ordering::Relaxed),
             });
         },
     );
@@ -570,6 +625,39 @@ mod tests {
     use objc2_core_foundation::Type;
 
     use super::*;
+
+    #[test]
+    fn a_running_capture_at_its_published_rate_is_steady() {
+        assert_eq!(drift(48000.0, None, 48000.0), Drift::Steady);
+        assert_eq!(drift(48000.0, Some(24000.0), 48000.0), Drift::Steady);
+    }
+
+    #[test]
+    fn a_first_reading_at_another_rate_is_not_acted_on() {
+        assert_eq!(drift(48000.0, None, 24000.0), Drift::Moving(24000.0));
+    }
+
+    #[test]
+    fn headphones_that_entered_headset_mode_after_the_start_arrive_at_the_new_rate() {
+        assert_eq!(
+            drift(48000.0, Some(24000.0), 24000.0),
+            Drift::Arrived(24000.0)
+        );
+    }
+
+    #[test]
+    fn a_rate_that_keeps_moving_has_not_arrived() {
+        assert_eq!(
+            drift(48000.0, Some(24000.0), 16000.0),
+            Drift::Moving(16000.0)
+        );
+    }
+
+    #[test]
+    fn a_reading_that_is_no_rate_leaves_the_published_one_standing() {
+        assert_eq!(drift(48000.0, Some(24000.0), 0.0), Drift::Steady);
+        assert_eq!(drift(48000.0, Some(24000.0), f64::NAN), Drift::Steady);
+    }
 
     #[test]
     fn a_first_reading_is_never_taken_as_settled() {
