@@ -14,11 +14,15 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 use url::Url;
 use wry::http::Request;
-use wry::{PermissionKind, PermissionResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin};
+use wry::{
+    PermissionKind, PermissionResponse, WebView, WebViewBuilder, WebViewBuilderExtDarwin,
+    WebViewExtMacOS,
+};
 
 use crate::activity::ActivityEvent;
 use crate::identity;
 use crate::macos::menu;
+use crate::macos::page::{self, Ending};
 use crate::provider::{self, Claim, Provider, UserAgent};
 use crate::tracks::Messages;
 
@@ -64,9 +68,25 @@ pub struct Channels {
 pub struct Shell(EventLoop<Signal>);
 
 struct Meeting {
-    _webview: WebView,
+    webview: WebView,
     window: Window,
     url: Url,
+}
+
+impl Drop for Meeting {
+    fn drop(&mut self) {
+        let Self {
+            webview,
+            window: _,
+            url: _,
+        } = self;
+        match page::end(&webview.webview()) {
+            Ending::Ended => {}
+            Ending::Unsupported => {
+                warn!("this WebKit cannot end a page, so the meeting page can outlive its window");
+            }
+        }
+    }
 }
 
 /// shell prepares the event loop on the calling thread, which has to be the main one.
@@ -127,7 +147,7 @@ fn open(
         return;
     };
     if let Some(Meeting {
-        _webview: _,
+        webview: _,
         window,
         url: current,
     }) = meeting
@@ -147,7 +167,7 @@ fn open(
     target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
     window.set_focus();
     *meeting = Some(Meeting {
-        _webview: webview,
+        webview,
         window,
         url,
     });

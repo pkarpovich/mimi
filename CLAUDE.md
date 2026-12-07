@@ -37,11 +37,12 @@ src/instance.rs         the advisory single-instance lock
 src/macos/mod.rs        raw Core Audio property helpers                              (unsafe)
 src/macos/audiofile.rs  AudioFile open/create/packet copy for the remux              (unsafe)
 src/macos/menu.rs       the application menu the meeting window needs                (unsafe)
+src/macos/page.rs       ending a meeting page when its window goes                   (unsafe)
 ```
 
 ## Unsafe containment
 
-`unsafe` lives in exactly three places: `src/macos/`, `src/capture/tap.rs` and `src/writer.rs` - the code that touches Core Audio, AudioToolbox and AppKit directly. Nothing above them sees a raw pointer. The check is a grep, and it is part of the definition of done:
+`unsafe` lives in exactly three places: `src/macos/`, `src/capture/tap.rs` and `src/writer.rs` - the code that touches Core Audio, AudioToolbox, AppKit and WebKit directly. Nothing above them sees a raw pointer. The check is a grep, and it is part of the definition of done:
 
 ```sh
 ! grep -rn 'unsafe' src --include='*.rs' | grep -vE '^src/(macos/|capture/tap\.rs|writer\.rs)'
@@ -142,6 +143,8 @@ mimi is also a browser for meetings. The bundle declares the `http` and `https` 
 The window does not replace the recording, it starts it. `window` sends `WindowOpened` and `WindowClosed` into the same channel the poller writes to, and `Decider` counts the open window as one more holder: it starts a session, keeps it while a native meeting application comes and goes, and closing it ends the session through the same grace period. The allow-list cannot do this job. Measured in a live Meet call: the process that holds the microphone for a WebKit window is `com.apple.WebKit.GPU`, which is the name Safari's own meetings carry too, so no prefix tells mimi's window from Safari.
 
 The session runs while the window is open, not while the page says a call is on. The stereo recording is the safety net for the participant tracks, and a safety net that waits for a signal from the injected script fails together with it.
+
+Closing the window does not end the page, so `Meeting` ends it. Measured on the first day of use: a window closed at 10:02 left its page process running, and 4 h 40 min later that page still held the camera. Reproduced apart from mimi, with a `wry` web view on a page that captures through WebKit's mock devices: after the view and its window were dropped the page went on answering with both tracks live for as long as the process ran, and the view object was still on the heap. wry's drop removes the message handler and takes the view out of its superview, and the page ends only when WebKit deallocates the view, which a drop cannot promise. What held the view was not established. So `Drop for Meeting` calls `macos::page::end`, which sends the view `_close`: in the same reproduction the page's last request is the one before the drop and its process is gone 12 s later, while the view object is still held. It sits in `Drop` because a second link replaces the meeting without passing through `close`. `_close` is not public API, so `end` asks the class first and answers `Unsupported` rather than raising, and the window logs that the page can outlive it. A navigation to `about:blank` issued right before the drop was tried first and never lands.
 
 `session::run` has its own thread and the main thread runs the event loop, because AppKit accepts nothing else. That split is also what keeps the window alive on a first run. Measured: with the microphone prompt unanswered the session thread sits inside `AudioDeviceCreateIOProcIDWithBlock` for as long as the prompt is on screen. On the main thread that wait would freeze the window the user needs to answer the page's own prompts. The session thread owns a `Remote`, and dropping it - at the end of the run loop or in a panic - ends the event loop, so the process never outlives its session loop as a window with nothing behind it.
 
