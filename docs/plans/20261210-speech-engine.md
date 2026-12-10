@@ -153,11 +153,14 @@
 
 ### Task 12: verify acceptance
 
-- [ ] run `mise run speech-parity` again on the final code: it passes
-- [ ] run the whole suite 3 times in a row: `mise run check` is green every time
-- [ ] the unsafe greps of `CLAUDE.md` pass, and `rg -n 'unsafe' crates` finds only `forbid(unsafe_code)`
-- [ ] `git diff <starting commit> -- mimi.entitlements build.rs src/capture src/writer.rs src/sink.rs src/sink src/finish.rs src/hook.rs` is empty: the recorder's own path is untouched
-- [ ] every requirement of the Overview is met: read it again line by line against the code
+- [x] run `mise run speech-parity` again on the final code: it passes
+- [x] run the whole suite 3 times in a row: `mise run check` is green every time
+- [x] the unsafe greps of `CLAUDE.md` pass, and `rg -n 'unsafe' crates` finds only `forbid(unsafe_code)`
+- [x] `git diff <starting commit> -- mimi.entitlements build.rs src/capture src/writer.rs src/sink.rs src/sink src/finish.rs src/hook.rs` is empty: the recorder's own path is untouched
+- [x] every requirement of the Overview is met: read it again line by line against the code. One exception: "at most two packets" is not a bound of the code, see below
++ parity on the final code: load 3.3 s, 9.4 times real time per lane, peak footprint 1.11 GB (`/usr/bin/time -l`), binary 28.3 MB. Not measured again: the comparison with the default device policy
++ the word hold, simulated from `parity/tokens.json`: 72, 101 and 11 pieces waited 0, 1 and 2 packets (p50 0.64 s, p95 1.28 s)
+! "at most two packets" is not enforced: "Words" releases nothing while each next packet brings only continuation pieces of the last word, and the limit of 64 pieces does not act when a word start is held. The hold ends at the next word start or at a packet without tokens. For the user: reword the Overview or add a cap to "Words"
 
 ### Task 13: documentation
 
@@ -165,6 +168,7 @@
 - [ ] `CLAUDE.md`: the module layout of `speech-worker`, and one section with the rules that were measured: the mel is computed outside the graphs, the context is given as 16 frames and never read from the manifest, state tensors are bound by name, the device policy is set to the CPU on every session, no LTO while `ort` is at rc.15, only the host makes gaps. It also says how the three files in `crates/speech-worker/tests/data` are made, as one command that was run and gave the same bytes: `uv run --no-project --python 3.12 --with-requirements scripts/speech-model/requirements.txt --with "gigaam @ git+https://github.com/salute-developers/GigaAM.git@<the commit in scripts/speech-model.fish>" python -I scripts/speech-model/fixtures.py crates/speech-worker/tests/data`
 - [ ] run the gate
 + since task 11 `Mimi.app` ships the worker: the sentence of `CLAUDE.md` that says it does not, and the one that calls the worker inert, are out of date
++ README and `CLAUDE.md` state the word hold as measured, not as a bound
 
 ## Technical Details
 
