@@ -47,15 +47,16 @@
 
 ### Task 1: a missing model has its own exit code and its own reason
 
-- [ ] verify the base: `git merge-base --is-ancestor origin/main HEAD` succeeds and `crates/speech-host/src/supervisor.rs` exists. Note the starting commit in a `+` line under this task for task 12
-- [ ] verify what the branch brings: `scripts/speech-model.fish`, `crates/speech-worker/tests/data/signal.f32` (128 000 bytes), `mel.f32` (50 944 bytes) and `echo.onnx` exist, and the model directory holds `manifest.json`, the five files it lists, `parity/clip.f32` and `parity/tokens.json`. A missing one is a blocker: write it down and stop
-- [ ] `crates/speech-protocol/src/lib.rs`: `pub const EXIT_NO_MODEL: u8 = 5;`
-- [ ] `crates/speech-host/src/transcript.rs`: `Reason::NoModel`, written as `"no model"`
-- [ ] `crates/speech-host/src/supervisor.rs` `decide`: an exit code of `EXIT_NO_MODEL` answers `Incomplete(Reason::NoModel)`, in the arm that already handles 126 and 127. It stays after `Complete` and after `cause`, so a shutdown or a superseded session keeps its own reason, and before the match on `(heard, fed)`, so a write that failed because the worker was gone does not hide it
-- [ ] tests that call `decide` directly, with `ExitStatusExt::from_raw(5 << 8)`: no cause with `Fed::Short(Reason::WorkerExited)` and `Heard::Silent` gives `NoModel`. The same with `Fed::Delivered` gives `NoModel`. A cause of `Shutdown` and of `Superseded` with exit 5 keeps the cause
-- [ ] test through the supervisor, modelled on the existing test of a worker that exits: a fake `/bin/sh -c 'exit 5'` ends the transcript with `no model`
-- [ ] test in `transcript.rs`: the reason is spelled `no model`
-- [ ] run the gate
+- [x] verify the base: `git merge-base --is-ancestor origin/main HEAD` succeeds and `crates/speech-host/src/supervisor.rs` exists. Note the starting commit in a `+` line under this task for task 12
+- [x] verify what the branch brings: `scripts/speech-model.fish`, `crates/speech-worker/tests/data/signal.f32` (128 000 bytes), `mel.f32` (50 944 bytes) and `echo.onnx` exist, and the model directory holds `manifest.json`, the five files it lists, `parity/clip.f32` and `parity/tokens.json`. A missing one is a blocker: write it down and stop
+- [x] `crates/speech-protocol/src/lib.rs`: `pub const EXIT_NO_MODEL: u8 = 5;`
+- [x] `crates/speech-host/src/transcript.rs`: `Reason::NoModel`, written as `"no model"`
+- [x] `crates/speech-host/src/supervisor.rs` `decide`: an exit code of `EXIT_NO_MODEL` answers `Incomplete(Reason::NoModel)`, in the arm that already handles 126 and 127. It stays after `Complete` and after `cause`, so a shutdown or a superseded session keeps its own reason, and before the match on `(heard, fed)`, so a write that failed because the worker was gone does not hide it
+- [x] tests that call `decide` directly, with `ExitStatusExt::from_raw(5 << 8)`: no cause with `Fed::Short(Reason::WorkerExited)` and `Heard::Silent` gives `NoModel`. The same with `Fed::Delivered` gives `NoModel`. A cause of `Shutdown` and of `Superseded` with exit 5 keeps the cause
+- [x] test through the supervisor, modelled on the existing test of a worker that exits: a fake `/bin/sh -c 'exit 5'` ends the transcript with `no model`
+- [x] test in `transcript.rs`: the reason is spelled `no model`
+- [x] run the gate
++ starting commit for task 12: `2e502b0`
 
 ### Task 2: the worker is a library with an `Engine`, a reader thread and a backlog
 
