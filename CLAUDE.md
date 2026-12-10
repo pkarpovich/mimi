@@ -74,7 +74,7 @@ Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and 
 
 **Hello is sent when the rate is known,** which is when the first block of audio exists, so a worker waits for it without a deadline of its own.
 
-**`ready` means hello was accepted, not that an engine is loaded.** Whatever a loading worker does with the audio that arrives meanwhile, audio it discards is reported with a `gap` line, never silently.
+**`ready` means hello was accepted, not that an engine is loaded.** A `gap` line only answers a gap record the recorder sent and has to match it exactly; the recorder refuses any other as a protocol violation. A worker that loads slowly therefore holds the audio that arrives meanwhile rather than discarding it, and letting version 1 drop audio means changing the monitor's gap rule first.
 
 **A gap is a boundary.** Lost audio is a record of its own, ranges are contiguous, and nothing is concatenated across the hole: the pending phrases are printed, then the `gap`, and a new run starts at its end.
 
@@ -88,7 +88,7 @@ The rule of the finalization work holds without exception: nothing beside the re
 
 **Everything the recorder does about speech is a library crate, `speech-host`.** Inside `mimi` the parts would have had to appear together with their only caller or fail the dead-code lint. As a library they are built and tested bottom-up, and the recorder's part is the tee in the writer and the wiring in `session`, `speech` and `main`.
 
-**The tee is a bounded channel with `try_send`, and each block carries its position.** The writer offers a block only after `file.write` accepted it, so a position is a count of frames in the file and the transcript's clock is the recording's. Blocks vary in length after resampling, so a drop counter would give neither end of a hole: `Feed` derives every hole from positions, at the head, in the middle and at the tail. Blocks the capture ring lost never reach the file and are not gaps. `capture::ring` was not reused: it is the real-time ring, two separate tracks in fixed slots.
+**The tee is a bounded channel with `try_send`, and each block carries its position.** The writer offers a block only after `file.write` accepted it, so a position is a count of the frames the file was given, at the client rate of its first block, and the transcript's clock is the recording's. Blocks vary in length after resampling, so a drop counter would give neither end of a hole: `Feed` derives every hole from positions, at the head, in the middle and at the tail. Blocks the capture ring lost never reach the file and are not gaps. `capture::ring` was not reused: it is the real-time ring, two separate tracks in fixed slots.
 
 **The ending is not an item of the queue.** `Tee::close` publishes it in a slot both ends share and then drops the sender, so a full queue cannot lose it, and a sender gone with no ending is a writer thread that died. The writer closes the tee after `file.close()`: closed before it, a file whose close failed would get a transcript that calls itself complete. `WriterSettings` is neither `Clone` nor comparable for the same family of reasons - a second sender would keep the feed waiting after the first was closed.
 
@@ -99,6 +99,8 @@ The rule of the finalization work holds without exception: nothing beside the re
 **A record is entered in the ledger before it is written to the worker, one record at a time.** Entered after the write, a fast worker's answer reaches the reader first and is refused. Entered for several records at once, a worker could acknowledge audio it was never sent. The worker's output is not trusted: `Monitor` checks every line against the ledger before it reaches the transcript, the first violation ends the feed, and `GAPS_MAX` keeps a worker that reads and never answers from growing the ledger without bound.
 
 **The worker stays in the recorder's process group.** It has no descendants, and launchd removes the job's own group when the daemon dies; a group of its own would outlive a killed daemon until it noticed the closed pipe. The price is that a terminal's Ctrl-C signals the worker too, so the open transcript of a foreground run ends as `worker exited`. It is started through `nice`, which execs in place, so the child's pid is the worker's; `nice` reports a program it cannot run as 126 or 127, which is why those two codes read as `worker not started`.
+
+**Workers are spawned one at a time.** On macOS `std` creates a pipe and marks it close-on-exec in a second step, so two spawns at once can hand one worker the other's stdin, and that one never sees end of input. The lock does not cover the hook's `sh`: a hook that inherits a worker's pipes delays that transcript's `end` line until it exits, never the recording.
 
 **The session loop never joins anything of speech and never does its I/O.** `Transcripts::begin` is called with capture already running, so it only starts a thread: the transcript is created and the worker spawned on the control thread. `finish_session` does nothing about speech - the writer's close of the tee is the whole signal. Joining the supervisor there would make the next session wait for the worker's goodbye, which is the wait the finalization work removed.
 

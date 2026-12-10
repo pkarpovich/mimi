@@ -280,6 +280,35 @@ mod tests {
     }
 
     #[test]
+    fn close_does_not_wait_for_a_transcript_stuck_on_its_disk() {
+        let first = TempDir::new("registry-stuck-first");
+        let second = TempDir::new("registry-stuck-second");
+        let mut registry = Registry::default();
+        let (release, hold) = held();
+        let (arrived, writing) = mpsc::channel();
+        let gates = Gates {
+            end: Box::new(move || {
+                let _ = arrived.send(());
+                hold();
+            }),
+            ..Gates::open()
+        };
+        let tee = registry
+            .start_gated(&first, &answering(&ANSWERS), gates)
+            .unwrap();
+        meeting(tee, Ending::Whole { position: 960 });
+        writing.recv_timeout(WAIT).unwrap();
+        let _second_tee = registry.start(&second, SLEEPS).unwrap();
+
+        let asked = Instant::now();
+        registry.close(Duration::from_millis(100), Duration::from_millis(500));
+
+        assert!(asked.elapsed() < WAIT);
+        drop(release);
+        assert_ended(&first, Outcome::Complete);
+    }
+
+    #[test]
     fn close_returns_at_once_when_nothing_runs() {
         let asked = Instant::now();
         Supervisors::default().close(WAIT, WAIT);

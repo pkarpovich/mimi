@@ -171,7 +171,7 @@ The file is mode `0600`, one JSON object per line, each line flushed as it is wr
 | `kind` | fields | meaning |
 |---|---|---|
 | `start` | `started_at`, `lanes` | the first line, written when the file is created, before the worker exists; `started_at` is the session's |
-| `ready` | `engine`, `rate` | the worker answered; `rate` is the rate of the audio it is given |
+| `ready` | `engine`, `rate` | the worker answered; `rate` is the rate of the audio it is given, which is what capture delivered first and can differ from the file's `sample_rate`; the times agree with the recording either way |
 | `phrase` | `lane`, `id`, `start_ms`, `end_ms`, `text` | words heard on `microphone` (you) or `system` (everyone else); `id` only ever grows |
 | `gap` | `start_ms`, `end_ms` | a stretch of the recording the worker was never given because it fell behind; the audio file holds it, the transcript does not |
 | `end` | `outcome`, `reason` | the last line: `complete`, or `incomplete` with a reason |
@@ -258,7 +258,7 @@ Every event goes to stderr, so under the LaunchAgent the file to read is `~/Libr
 
 ## Development
 
-A Rust toolchain of 1.88 or newer (edition 2024, and the speech crates use let chains) and the Xcode command line tools have to be there already; `.mise.toml` carries the tasks, not a toolchain pin.
+A Rust toolchain of 1.88 or newer (edition 2024 with let chains) and the Xcode command line tools have to be there already; `.mise.toml` carries the tasks, not a toolchain pin.
 
 ```sh
 mise run check   # cargo fmt --check, clippy -D warnings, cargo test

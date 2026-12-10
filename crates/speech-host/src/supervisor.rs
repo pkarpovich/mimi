@@ -1,6 +1,6 @@
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::io::{self, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, Sender};
@@ -113,8 +113,11 @@ type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 
 type Gate = Box<dyn FnOnce() + Send>;
 
+static SPAWN: Mutex<()> = Mutex::new(());
+
 /// Gates is where a test holds a supervisor back.
 pub(crate) struct Gates {
+    pub(crate) written: Box<dyn FnMut() + Send>,
     pub(crate) reaped: Gate,
     pub(crate) end: Gate,
 }
@@ -123,6 +126,7 @@ impl Gates {
     /// open holds nothing back.
     pub(crate) fn open() -> Self {
         Self {
+            written: Box::new(|| {}),
             reaped: Box::new(|| {}),
             end: Box::new(|| {}),
         }
@@ -228,6 +232,7 @@ fn control(settings: Settings, tap: Tap, clock: Clock, channels: Channels, gates
         progress,
     } = channels;
     let Gates {
+        written: after_write,
         reaped: before_reaped,
         end: before_end,
     } = gates;
@@ -244,13 +249,7 @@ fn control(settings: Settings, tap: Tap, clock: Clock, channels: Channels, gates
             return;
         }
     };
-    let child = Command::new(NICE)
-        .args(["-n", NICENESS])
-        .arg(program)
-        .args(arguments)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn();
+    let child = spawn(&program, arguments);
     let mut child = match child {
         Ok(child) => child,
         Err(error) => {
@@ -278,7 +277,7 @@ fn control(settings: Settings, tap: Tap, clock: Clock, channels: Channels, gates
         let shared = Arc::clone(&shared);
         let reports = reports.clone();
         move || {
-            let fed = deliver(tap, stdin, timeouts.tick, &shared, &reports);
+            let fed = deliver(tap, stdin, timeouts.tick, &shared, &reports, after_write);
             let _ = reports.send(Report::Fed(fed));
         }
     });
@@ -393,6 +392,17 @@ fn control(settings: Settings, tap: Tap, clock: Clock, channels: Channels, gates
     let _ = progress.send(Progress::Finished(outcome));
 }
 
+fn spawn(program: &Path, arguments: Vec<OsString>) -> io::Result<Child> {
+    let _one_at_a_time = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    Command::new(NICE)
+        .args(["-n", NICENESS])
+        .arg(program)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+}
+
 fn abandon(child: &mut Child, shared: &Shared) {
     shared.abandoned.store(true, Ordering::SeqCst);
     if let Err(error) = child.kill() {
@@ -401,6 +411,11 @@ fn abandon(child: &mut Child, shared: &Shared) {
 }
 
 fn decide(cause: Option<Reason>, status: Option<ExitStatus>, fed: Fed, heard: Heard) -> Outcome {
+    if let (Heard::Bye, Fed::Delivered) = (heard, fed)
+        && status.is_some_and(|status| status.success())
+    {
+        return Outcome::Complete;
+    }
     if let Some(reason) = cause {
         return Outcome::Incomplete(reason);
     }
@@ -410,9 +425,6 @@ fn decide(cause: Option<Reason>, status: Option<ExitStatus>, fed: Fed, heard: He
     match (heard, fed) {
         (Heard::Broken(reason), Fed::Delivered | Fed::Short(_))
         | (Heard::Bye | Heard::Silent, Fed::Short(reason)) => Outcome::Incomplete(reason),
-        (Heard::Bye, Fed::Delivered) if status.is_some_and(|status| status.success()) => {
-            Outcome::Complete
-        }
         (Heard::Bye | Heard::Silent, Fed::Delivered) => Outcome::Incomplete(Reason::WorkerExited),
     }
 }
@@ -423,6 +435,7 @@ fn deliver(
     tick: Duration,
     shared: &Shared,
     reports: &Sender<Report>,
+    mut after_write: Box<dyn FnMut() + Send>,
 ) -> Fed {
     let mut feed = Feed::default();
     let mut audio = Audio::Absent;
@@ -451,6 +464,7 @@ fn deliver(
             if let Err(reason) = send(record, &mut stdin, shared, reports) {
                 return Fed::Short(reason);
             }
+            after_write();
         }
         if let Some(fed) = last {
             return fed;
@@ -513,7 +527,15 @@ fn listen(
     let mut buffer = [0; READ_LEN];
     loop {
         let count = match stdout.read(&mut buffer) {
-            Ok(0) => return heard,
+            Ok(0) => {
+                if let Heard::Bye = heard
+                    && let Err(error) = lines.finish()
+                {
+                    warn!(%error, "the speech worker broke the protocol");
+                    return Heard::Broken(Reason::ProtocolBroken);
+                }
+                return heard;
+            }
             Ok(count) => count,
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Err(error) => {
@@ -586,11 +608,12 @@ fn conclude(transcript: &mut Transcript, outcome: Outcome) {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fs;
-    use std::path::Path;
+    use std::os::unix::process::ExitStatusExt;
 
     use speech_protocol::{Hello, Lanes, PROTOCOL, Record, Records};
 
     use super::*;
+    use crate::ledger::GAPS_MAX;
     use crate::tee::{Block, Offer, TEE_SLOTS, Tee, tee};
 
     pub(crate) const WAIT: Duration = Duration::from_secs(10);
@@ -1025,6 +1048,233 @@ pub(crate) mod tests {
             fs::read_to_string(dir.transcript()).unwrap(),
             "somebody else's"
         );
+    }
+
+    #[derive(Clone)]
+    struct Dial {
+        base: Instant,
+        seconds: Arc<AtomicU64>,
+        reads: Arc<AtomicU64>,
+    }
+
+    impl Dial {
+        fn new() -> Self {
+            Self {
+                base: Instant::now(),
+                seconds: Arc::default(),
+                reads: Arc::default(),
+            }
+        }
+
+        fn clock(&self) -> impl Fn() -> Instant + Send + Sync + 'static {
+            let dial = self.clone();
+            move || {
+                dial.reads.fetch_add(1, Ordering::SeqCst);
+                dial.base + Duration::from_secs(dial.seconds.load(Ordering::SeqCst))
+            }
+        }
+
+        fn advance(&self, seconds: u64) {
+            self.seconds.fetch_add(seconds, Ordering::SeqCst);
+            let seen = self.reads.load(Ordering::SeqCst) + 3;
+            until(|| self.reads.load(Ordering::SeqCst) >= seen);
+        }
+    }
+
+    fn until(met: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while !met() {
+            assert!(Instant::now() < deadline, "the condition was not met");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn says_ready(transcript: &Path) -> bool {
+        fs::read_to_string(transcript)
+            .unwrap_or_default()
+            .contains(r#""kind":"ready""#)
+    }
+
+    #[test]
+    fn a_worker_that_answered_ready_is_not_held_to_the_ready_timeout() {
+        let dir = TempDir::new("in-time");
+        let timeouts = Timeouts {
+            ready: Duration::from_secs(30),
+            ..patient()
+        };
+        let script = format!("head -c 24 > /dev/null; echo '{READY}'; exec cat > /dev/null");
+        let dial = Dial::new();
+        let (running, tee) = start(&dir, dir.fake(&script, timeouts), dial.clock());
+        offer(&tee, 0);
+        until(|| says_ready(&dir.transcript()));
+        dial.advance(100);
+        tee.close(Ending::Whole { position: 240 });
+
+        assert_ends(&dir, &running, Reason::WorkerExited);
+    }
+
+    #[test]
+    fn a_worker_that_ignores_a_feed_that_stopped_is_not_waited_for_forever() {
+        let dir = TempDir::new("ignores");
+        let timeouts = Timeouts {
+            end: Duration::from_secs(60),
+            ..patient()
+        };
+        let (running, tee) = start(&dir, dir.fake("exec sleep 600", timeouts), stepping());
+        drop(tee);
+
+        assert_ends(&dir, &running, Reason::RecordingFailed);
+    }
+
+    #[test]
+    fn a_record_is_in_the_ledger_before_the_worker_can_answer_it() {
+        let dir = TempDir::new("entered");
+        let script = format!("head -c 1 > /dev/null; echo '{READY}'; exec cat > /dev/null");
+        let transcript = dir.transcript();
+        let gates = Gates {
+            written: Box::new(move || {
+                let deadline = Instant::now() + WAIT / 2;
+                while !says_ready(&transcript) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }),
+            ..Gates::open()
+        };
+        let (tee, tap) = tee(TEE_SLOTS);
+        let supervisor = Supervisor::start_gated(
+            dir.fake(&script, patient()),
+            tap,
+            Box::new(Instant::now),
+            gates,
+        );
+        let running = Running {
+            supervisor,
+            dir: &dir,
+        };
+        offer(&tee, 0);
+        tee.close(Ending::Whole { position: 240 });
+
+        assert_ends(&dir, &running, Reason::WorkerExited);
+    }
+
+    #[test]
+    fn a_write_that_returned_is_not_a_stall() {
+        let dir = TempDir::new("returned");
+        let timeouts = Timeouts {
+            stall: Duration::from_secs(10),
+            ..patient()
+        };
+        let (written, writes) = mpsc::channel();
+        let gates = Gates {
+            written: Box::new(move || {
+                let _ = written.send(());
+            }),
+            ..Gates::open()
+        };
+        let dial = Dial::new();
+        let (tee, tap) = tee(TEE_SLOTS);
+        let supervisor = Supervisor::start_gated(
+            dir.fake("exec cat > /dev/null", timeouts),
+            tap,
+            Box::new(dial.clock()),
+            gates,
+        );
+        let running = Running {
+            supervisor,
+            dir: &dir,
+        };
+        offer(&tee, 0);
+        writes.recv_timeout(WAIT).unwrap();
+        writes.recv_timeout(WAIT).unwrap();
+        dial.advance(100);
+        tee.close(Ending::Whole { position: 240 });
+
+        assert_ends(&dir, &running, Reason::WorkerExited);
+    }
+
+    #[test]
+    fn a_worker_that_leaves_every_gap_unanswered_breaks_the_protocol() {
+        let dir = TempDir::new("gaps");
+        let (running, tee) = start(
+            &dir,
+            dir.fake("exec cat > /dev/null", patient()),
+            Instant::now,
+        );
+        for index in 0..=GAPS_MAX as u64 + 1 {
+            until(|| match tee.offer(block(index * 2, 1)) {
+                Offer::Queued | Offer::Gone => true,
+                Offer::Dropped {
+                    position: _,
+                    frames: _,
+                } => false,
+            });
+        }
+
+        assert_ends(&dir, &running, Reason::ProtocolBroken);
+    }
+
+    #[test]
+    fn a_worker_that_floods_the_transcript_is_stopped() {
+        let dir = TempDir::new("flood");
+        let flood = r#"awk 'BEGIN { text = sprintf("%16000s", ""); for (i = 0; i < 4500; i++) printf "{\"kind\":\"phrase\",\"lane\":0,\"id\":%d,\"start\":%d,\"end\":%d,\"text\":\"%s\"}\n", i, i, i + 1, text }'"#;
+        let script = format!("cat > /dev/null; echo '{READY}'; {flood}; exec sleep 600");
+        let (running, tee) = quick(&dir, &script);
+        assert_eq!(tee.offer(block(0, 8192)), Offer::Queued);
+        tee.close(Ending::Whole { position: 8192 });
+
+        assert_ends(&dir, &running, Reason::TooLarge);
+    }
+
+    #[test]
+    fn a_bye_followed_by_a_cut_line_breaks_the_protocol() {
+        let dir = TempDir::new("cut");
+        let bye = r#"{"kind":"bye","position":240}"#;
+        let script = format!("{}; printf cut", answering(&[READY, bye]));
+        let (running, tee) = quick(&dir, &script);
+        offer(&tee, 0);
+        tee.close(Ending::Whole { position: 240 });
+
+        assert_ends(&dir, &running, Reason::ProtocolBroken);
+    }
+
+    #[test]
+    fn a_bye_followed_by_a_failed_exit_is_not_complete() {
+        let dir = TempDir::new("bye-failed");
+        let script = format!("{}; exit 3", answering(&ANSWERS));
+        let (running, tee) = quick(&dir, &script);
+        meeting(tee, Ending::Whole { position: 960 });
+
+        assert_ends(&dir, &running, Reason::WorkerExited);
+    }
+
+    #[test]
+    fn a_worker_that_cannot_be_executed_is_not_started() {
+        let dir = TempDir::new("not-executable");
+        let program = dir.0.join("mimi-speech");
+        fs::write(&program, "").unwrap();
+        let settings = Settings {
+            program,
+            ..dir.fake("", Timeouts::default())
+        };
+        let (running, tee) = start(&dir, settings, Instant::now);
+        offer(&tee, 0);
+
+        assert_ends(&dir, &running, Reason::WorkerNotStarted);
+    }
+
+    #[test]
+    fn a_cancel_that_came_after_a_clean_end_changes_nothing() {
+        let decided = |status: i32| {
+            decide(
+                Some(Reason::Superseded),
+                Some(ExitStatus::from_raw(status)),
+                Fed::Delivered,
+                Heard::Bye,
+            )
+        };
+
+        assert_eq!(decided(0), Outcome::Complete);
+        assert_eq!(decided(9), Outcome::Incomplete(Reason::Superseded));
     }
 
     #[test]

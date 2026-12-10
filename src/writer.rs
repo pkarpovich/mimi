@@ -255,10 +255,7 @@ impl Speech {
             tee.close(Ending::Unsupported);
             return;
         };
-        let Ok(frames) = u32::try_from(frames) else {
-            self.tee = Some(tee);
-            return;
-        };
+        let frames = u32::try_from(frames).expect("a block the file took fits the wire");
         let offered = tee.offer(SpeechBlock {
             rate,
             position,
@@ -1052,6 +1049,44 @@ mod tests {
             },
             consumer,
             Formats::new(),
+        );
+        let Finished {
+            error,
+            verdict: _,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
+        assert!(error.is_some());
+        assert_eq!(
+            taken(&tap),
+            (Vec::new(), Some(Ending::Failed { position: 0 }))
+        );
+    }
+
+    #[test]
+    fn a_write_that_fails_closes_the_tee_as_failed() {
+        let file = TempFile::new();
+        let formats = Formats::new();
+        formats.publish(1, -1.0);
+        let (producer, consumer) = ring(16, 2048);
+        let samples = vec![0.25; 2048];
+        producer.push(BlockRef {
+            microphone: &samples,
+            system: &samples,
+            frames: 2048,
+            host_time: 0,
+            generation: 1,
+        });
+        let (writing, tap) = tee(1);
+        let writer = spawn(
+            WriterSettings {
+                path: file.path().to_path_buf(),
+                sample_rate: 24_000,
+                bit_rate: 96_000,
+                tee: Some(writing),
+            },
+            consumer,
+            formats,
         );
         let Finished {
             error,
