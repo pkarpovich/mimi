@@ -264,7 +264,7 @@ pub fn file_stem(started_at: DateTime<Local>, label: &str) -> String {
     format!("{}-{label}", started_at.format("%Y-%m-%dT%H-%M-%S"))
 }
 
-/// open_leased creates a start record that is locked from the moment it exists.
+/// open_leased creates a start record and takes its lock in the same call.
 pub fn open_leased(path: &Path) -> Result<File, io::Error> {
     OpenOptions::new()
         .write(true)
