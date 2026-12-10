@@ -393,14 +393,20 @@ fn control(settings: Settings, tap: Tap, clock: Clock, channels: Channels, gates
 }
 
 fn spawn(program: &Path, arguments: Vec<OsString>) -> io::Result<Child> {
+    spawn_alone(
+        Command::new(NICE)
+            .args(["-n", NICENESS])
+            .arg(program)
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    )
+}
+
+/// spawn_alone spawns while no other caller does, so that no child inherits a worker's pipes.
+pub fn spawn_alone(command: &mut Command) -> io::Result<Child> {
     let _one_at_a_time = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
-    Command::new(NICE)
-        .args(["-n", NICENESS])
-        .arg(program)
-        .args(arguments)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
+    command.spawn()
 }
 
 fn abandon(child: &mut Child, shared: &Shared) {

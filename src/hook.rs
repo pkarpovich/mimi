@@ -89,17 +89,18 @@ impl Runner for ShellRunner {
         } = self;
         let Job { sidecar, recording } = job;
 
-        let child = Command::new(SHELL)
-            .arg("-c")
-            .arg(command)
-            .current_dir(cwd)
-            .env("MIMI_RECORDING", recording)
-            .env("MIMI_SIDECAR", sidecar)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn();
+        let child = speech_host::spawn_alone(
+            Command::new(SHELL)
+                .arg("-c")
+                .arg(command)
+                .current_dir(cwd)
+                .env("MIMI_RECORDING", recording)
+                .env("MIMI_SIDECAR", sidecar)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .process_group(0),
+        );
         let mut child = match child {
             Ok(child) => child,
             Err(source) => return Outcome::Failed(Failure::NotStarted(source)),
