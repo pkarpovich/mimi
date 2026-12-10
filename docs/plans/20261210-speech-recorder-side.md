@@ -252,19 +252,24 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 4: The supervisor
 
-- [ ] add `Supervisor::start` with the control thread, the worker spawn, the feed and reader threads and the outcome of Technical Details; the clock is an `impl Fn() -> Instant + Send`, the timeouts and `TICK` are fields of the settings; add `Supervisor::cancel`
-- [ ] add the way a supervisor reports "reaped" and "finished with this outcome", which tests and the registry share
-- [ ] follow these rules in every fake of this task: a fake that blocks does it in a process that replaced the shell with `exec`, so killing the pid leaves nothing holding a pipe; a fake prints a line only after it read the input that allows the line
-- [ ] write a test with a fake that copies its stdin to a file: after blocks with a hole and an ending, the file decodes to hello, pcm, the gap and end at the final position
-- [ ] write a test with a fake that reads its stdin to the end and then prints `ready`, `phrase`, `gap` and `bye` lines that match what was sent: the transcript holds the matching lines and ends `complete`
-- [ ] write tests of each incomplete outcome with its fake: exits at once; reads hello and prints a line that is not JSON; reads hello and prints 20 KB without a newline; reads everything and prints a phrase past what was sent; never reads, with more input than a pipe holds, fewer blocks than the tee holds and the stepping clock; reads everything and never prints, with the stepping clock (`"not ready in time"`); reads everything, prints `ready` and `bye` and then never exits, with the stepping clock (`"not finished in time"`)
-- [ ] write a test that a violation while the test still holds an open tee gives an outcome, and the test's next offer finds the feed gone
-- [ ] write tests: an ending of `Failed` gives `"recording failed"` even when `bye` arrived; `Unsupported` gives `"unsupported rate"`; a tap that ends with no block and position 0 gives `"no audio"`; with no block and a position past 0 gives `"audio lost"`; `cancel` gives `"superseded"`
-- [ ] write a test that a worker path that does not exist gives `"worker not started"`, the tap is dropped, and the transcript has its `start` and `end` lines
-- [ ] write a test that a transcript name that is taken spawns no process and drops the tap
-- [ ] write a test that "reaped" is reported while the reader is held by a gate before its `end` line
-- [ ] verify in every test above that the child was reaped, and that no test waits without a deadline
-- [ ] run `mise run check` and the per-task gate - must pass before task 5
+- [x] add `Supervisor::start` with the control thread, the worker spawn, the feed and reader threads and the outcome of Technical Details; the clock is an `impl Fn() -> Instant + Send`, the timeouts and `TICK` are fields of the settings; add `Supervisor::cancel`
+- [x] add the way a supervisor reports "reaped" and "finished with this outcome", which tests and the registry share
+- [x] follow these rules in every fake of this task: a fake that blocks does it in a process that replaced the shell with `exec`, so killing the pid leaves nothing holding a pipe; a fake prints a line only after it read the input that allows the line
+- [x] write a test with a fake that copies its stdin to a file: after blocks with a hole and an ending, the file decodes to hello, pcm, the gap and end at the final position
+- [x] write a test with a fake that reads its stdin to the end and then prints `ready`, `phrase`, `gap` and `bye` lines that match what was sent: the transcript holds the matching lines and ends `complete`
+- [x] write tests of each incomplete outcome with its fake: exits at once; reads hello and prints a line that is not JSON; reads hello and prints 20 KB without a newline; reads everything and prints a phrase past what was sent; never reads, with more input than a pipe holds, fewer blocks than the tee holds and the stepping clock; reads everything and never prints, with the stepping clock (`"not ready in time"`); reads everything, prints `ready` and `bye` and then never exits, with the stepping clock (`"not finished in time"`)
+- [x] write a test that a violation while the test still holds an open tee gives an outcome, and the test's next offer finds the feed gone
+- [x] write tests: an ending of `Failed` gives `"recording failed"` even when `bye` arrived; `Unsupported` gives `"unsupported rate"`; a tap that ends with no block and position 0 gives `"no audio"`; with no block and a position past 0 gives `"audio lost"`; `cancel` gives `"superseded"`
+- [x] write a test that a worker path that does not exist gives `"worker not started"`, the tap is dropped, and the transcript has its `start` and `end` lines
+- [x] write a test that a transcript name that is taken spawns no process and drops the tap
+- [x] write a test that "reaped" is reported while the reader is held by a gate before its `end` line
+- [x] verify in every test above that the child was reaped, and that no test waits without a deadline
+- [x] run `mise run check` and the per-task gate - must pass before task 5
++ the clock is `Send + Sync`: the feed thread reads it too, to stamp a write in flight
++ `END_TIMEOUT` also runs once the feed is over without an end record (unsupported rate, dead writer, failed write), so a worker that ignores its closed stdin cannot hang the supervisor; the reason is then the feed's
++ `nice` reports a program it cannot run as exit 126 or 127, so those two codes give `"worker not started"`
++ `Reaped` is announced as soon as the child is waited for, before the outcome is decided: deciding needs the reader's last report, and a reader stuck on a disk must not hold the place
++ `Supervisor::start_gated` is the private seam through which a test holds the reader before its `end` line
 
 ### Task 5: The registry
 

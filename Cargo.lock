@@ -509,6 +509,7 @@ dependencies = [
  "serde_json",
  "speech-protocol",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
