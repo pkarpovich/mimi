@@ -71,6 +71,8 @@ pub enum SinkError {
     },
     #[error("writing {path}: {source}")]
     Sidecar { path: PathBuf, source: io::Error },
+    #[error("{0} is left from an earlier attempt and could not be removed")]
+    Leftover(PathBuf),
 }
 
 /// Sink is what a finished recording is handed to; v1 has one, the local folder.
@@ -210,8 +212,11 @@ fn promote(dir: &Path, stem: &str) -> Result<Audio, SinkError> {
         }
         Err(error) => {
             remove(&remuxing);
-            if is_regular_file(&source) && is_regular_file(&m4a) {
-                remove(&m4a);
+            if let (Ok(true), Ok(true)) = (regular_file(&source), regular_file(&m4a)) {
+                match remove(&m4a) {
+                    Removal::Gone => {}
+                    Removal::Left => return Err(SinkError::Leftover(m4a)),
+                }
             }
             let adts = audio_path(dir, stem, Audio::Adts);
             rename(&source, &adts)?;
@@ -289,13 +294,6 @@ fn rename(from: &Path, to: &Path) -> Result<(), SinkError> {
         path: from.to_path_buf(),
         source,
     })
-}
-
-fn is_regular_file(path: &Path) -> bool {
-    let Ok(regular) = regular_file(path) else {
-        return false;
-    };
-    regular
 }
 
 /// regular_file answers whether the name itself is a regular file, without following a link.
@@ -619,6 +617,7 @@ fn claimed(partial: &Path) -> Option<(&Path, &str)> {
 
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
 
@@ -945,6 +944,59 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_m4a_that_cannot_be_removed_stops_the_commit() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+        let (partial, lease) = claim(dir.path(), &stem);
+        fs::write(&partial, b"not audio").expect("an unreadable source");
+        let stale = dir.path().join(format!("{stem}.m4a"));
+        fs::write(&stale, b"x").expect("a stale m4a");
+        let flag = |flag: &str| {
+            let flagged = Command::new("chflags").arg(flag).arg(&stale).status();
+            assert!(flagged.expect("run chflags").success());
+        };
+        flag("uchg");
+
+        let accepted = LocalFolder::new(None).accept(recording(partial.clone()), lease);
+        flag("nouchg");
+
+        match accepted {
+            Err(SinkError::Leftover(path)) => assert_eq!(path, stale),
+            Err(
+                failure @ (SinkError::NotPartial(_)
+                | SinkError::Rename { .. }
+                | SinkError::Describe { .. }
+                | SinkError::Sidecar { .. }),
+            ) => panic!("expected the leftover to stop the commit, got {failure}"),
+            Ok(()) => panic!("a second audio file must not be committed beside"),
+        }
+        assert!(partial.exists(), "the source stays for recovery");
+        assert!(start_record_path(dir.path(), &stem).exists());
+        assert!(!dir.path().join(format!("{stem}.aac")).exists());
+        assert!(!dir.path().join(format!("{stem}.json")).exists());
+    }
+
+    #[test]
+    fn an_audio_claim_that_fails_gives_the_start_record_back() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+
+        let failure = reserve(dir.path(), stem.clone(), &start_record(), |path| {
+            let file = open_leased(path)?;
+            let denied = Command::new("chmod")
+                .args(["+a", "everyone deny add_file"])
+                .arg(dir.path())
+                .status()?;
+            assert!(denied.success());
+            Ok(file)
+        })
+        .expect_err("no audio file can be created");
+
+        assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!start_record_path(dir.path(), &stem).exists());
+    }
+
+    #[test]
     fn only_a_file_system_without_flock_falls_back() {
         for (code, falls_back) in [
             (libc::ENOTSUP, true),
@@ -1230,7 +1282,8 @@ mod tests {
             SinkError::NotPartial(path) => assert_eq!(path, completed),
             SinkError::Rename { path: _, source: _ }
             | SinkError::Describe { path: _, source: _ }
-            | SinkError::Sidecar { path: _, source: _ } => panic!("{failure}"),
+            | SinkError::Sidecar { path: _, source: _ }
+            | SinkError::Leftover(_) => panic!("{failure}"),
         }
     }
 
@@ -1245,7 +1298,8 @@ mod tests {
             SinkError::Rename { path, source: _ } => assert_eq!(path, partial),
             SinkError::NotPartial(_)
             | SinkError::Describe { path: _, source: _ }
-            | SinkError::Sidecar { path: _, source: _ } => panic!("{failure}"),
+            | SinkError::Sidecar { path: _, source: _ }
+            | SinkError::Leftover(_) => panic!("{failure}"),
         }
     }
 
@@ -1471,7 +1525,8 @@ mod tests {
             }
             SinkError::NotPartial(_)
             | SinkError::Rename { path: _, source: _ }
-            | SinkError::Describe { path: _, source: _ } => panic!("{failure}"),
+            | SinkError::Describe { path: _, source: _ }
+            | SinkError::Leftover(_) => panic!("{failure}"),
         }
         assert!(partial.exists());
         assert!(start_record_path(dir.path(), &stem).exists());

@@ -11,7 +11,7 @@ use tracing::{info, warn};
 
 use super::{
     AUDIO_EXTENSION, Audio, Cleanup, Lease, LocalFolder, Origin, PARTIAL_EXTENSION, Recording,
-    SIDECAR_EXTENSION, StartRecord, Step, audio_path, beside, clean, m4a_partial_path,
+    SIDECAR_EXTENSION, StartRecord, Step, audio_path, beside, clean, lacks_flock, m4a_partial_path,
     partial_path, regular_file, remove, staged_path, start_record_path,
 };
 use crate::capture::Verdict;
@@ -260,19 +260,30 @@ fn list(dir: &Path) -> Option<Listing> {
     Some(Listing { claimed, recording })
 }
 
-fn report_unclaimed(dir: &Path, recording: Vec<String>) {
+fn unclaimed(dir: &Path, recording: Vec<String>) -> Vec<String> {
     let mut unclaimed = Vec::new();
     for stem in recording {
         // The record is looked for first: a session that is committing removes its source before
         // its record, so the other order would report a recording that has just completed.
-        if start_record_path(dir, &stem).exists() {
-            continue;
-        }
+        let record = entry(&start_record_path(dir, &stem));
         let source = partial_path(dir, &stem);
-        if source.exists() {
-            unclaimed.push(source.display().to_string());
+        // A file system without flock keeps the empty record its failed open created.
+        match (record, entry(&source)) {
+            (Entry::Absent, Entry::Empty | Entry::Filled | Entry::Other)
+            | (Entry::Empty, Entry::Filled) => unclaimed.push(source.display().to_string()),
+            (Entry::Absent, Entry::Absent)
+            | (Entry::Empty, Entry::Absent | Entry::Empty | Entry::Other)
+            | (
+                Entry::Filled | Entry::Other,
+                Entry::Absent | Entry::Empty | Entry::Filled | Entry::Other,
+            ) => {}
         }
     }
+    unclaimed
+}
+
+fn report_unclaimed(dir: &Path, recording: Vec<String>) {
+    let unclaimed = unclaimed(dir, recording);
     if !unclaimed.is_empty() {
         warn!(
             "left alone, with no start record to complete them from: {}",
@@ -309,7 +320,9 @@ fn take(path: &Path) -> Option<File> {
         Lock::Taken => {}
         Lock::HeldByAnother => return None,
         Lock::Failed(code) => {
-            warn!("{} could not be locked: error {code}", path.display());
+            if !lacks_flock(&io::Error::from_raw_os_error(code)) {
+                warn!("{} could not be locked: error {code}", path.display());
+            }
             return None;
         }
     }
@@ -787,7 +800,8 @@ mod tests {
             SinkError::Sidecar { path: _, source: _ } => {}
             SinkError::NotPartial(_)
             | SinkError::Rename { path: _, source: _ }
-            | SinkError::Describe { path: _, source: _ } => panic!("{failure}"),
+            | SinkError::Describe { path: _, source: _ }
+            | SinkError::Leftover(_) => panic!("{failure}"),
         }
         assert!(dir.path().join(format!("{stem}.m4a")).exists());
         fs::remove_dir(staged_path(dir.path(), stem)).expect("free the staged name");
@@ -879,6 +893,51 @@ mod tests {
         LocalFolder::new(None).recover(&missing, || false);
 
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn a_source_is_unclaimed_without_a_record_or_beside_the_one_a_failed_lock_left() {
+        let dir = TempDir::new();
+        for (stem, record, source) in [
+            ("bare", None, "x"),
+            ("unlockable", Some(""), "x"),
+            ("claiming", Some(""), ""),
+            ("claimed", Some("{}"), "x"),
+        ] {
+            if let Some(record) = record {
+                fs::write(start_record_path(dir.path(), stem), record).expect("the record");
+            }
+            fs::write(partial_path(dir.path(), stem), source).expect("the source");
+        }
+        let mut stems = Vec::new();
+        for stem in ["bare", "claimed", "claiming", "gone", "unlockable"] {
+            stems.push(stem.to_owned());
+        }
+
+        assert_eq!(
+            unclaimed(dir.path(), stems),
+            [
+                partial_path(dir.path(), "bare").display().to_string(),
+                partial_path(dir.path(), "unlockable").display().to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_start_record_name_that_is_not_a_file_is_passed_over_without_waiting() {
+        let dir = TempDir::new();
+        let pipe = start_record_path(dir.path(), "pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.expect("run mkfifo").success());
+        let folder = start_record_path(dir.path(), "folder");
+        fs::create_dir(&folder).expect("a directory in the way");
+        dir.touch("pipe.aac.partial");
+        dir.touch("folder.aac.partial");
+        let before = names(dir.path());
+
+        LocalFolder::new(None).recover(dir.path(), || false);
+
+        assert_eq!(names(dir.path()), before);
     }
 
     #[test]

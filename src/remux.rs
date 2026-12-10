@@ -232,7 +232,17 @@ mod tests {
 
         match error {
             RemuxError::Open { .. } => {}
-            other => panic!("expected an open error, got {other:?}"),
+            other @ (RemuxError::Create { .. }
+            | RemuxError::Format(_)
+            | RemuxError::Cookie(_)
+            | RemuxError::Read { .. }
+            | RemuxError::Write { .. }
+            | RemuxError::ShortWrite { .. }
+            | RemuxError::Incomplete { .. }
+            | RemuxError::Close { .. }
+            | RemuxError::Empty) => {
+                panic!("expected an open error, got {other:?}")
+            }
         }
     }
 
@@ -244,7 +254,21 @@ mod tests {
                 expected: 82,
                 written: 52,
             }) => {}
-            other => panic!("expected an incomplete copy, got {other:?}"),
+            other @ (Ok(())
+            | Err(
+                RemuxError::Open { .. }
+                | RemuxError::Create { .. }
+                | RemuxError::Format(_)
+                | RemuxError::Cookie(_)
+                | RemuxError::Read { .. }
+                | RemuxError::Write { .. }
+                | RemuxError::ShortWrite { .. }
+                | RemuxError::Close { .. }
+                | RemuxError::Empty
+                | RemuxError::Incomplete { .. },
+            )) => {
+                panic!("expected an incomplete copy, got {other:?}")
+            }
         }
     }
 
@@ -256,7 +280,17 @@ mod tests {
         let error = to_m4a(&missing, &destination).expect_err("a missing source cannot be remuxed");
         match error {
             RemuxError::Open { .. } => {}
-            other => panic!("expected an open error, got {other:?}"),
+            other @ (RemuxError::Create { .. }
+            | RemuxError::Format(_)
+            | RemuxError::Cookie(_)
+            | RemuxError::Read { .. }
+            | RemuxError::Write { .. }
+            | RemuxError::ShortWrite { .. }
+            | RemuxError::Incomplete { .. }
+            | RemuxError::Close { .. }
+            | RemuxError::Empty) => {
+                panic!("expected an open error, got {other:?}")
+            }
         }
     }
 }

@@ -95,7 +95,7 @@ A recovered recording is handed to the completion hook only when a hook was conf
 
 An `*.aac.partial` without a start record is left alone, and the log names it at every start: nothing proves that no recorder is writing it. Such a file comes from an older version, from a volume without file locks, or from a crash in the instant the name was being claimed. Removing it is your decision. On a volume without file locks (some network shares) sessions are recorded as usual, but they have no start record and cannot be recovered, and the log says so.
 
-A stopping daemon completes the sessions that have already ended before it exits. Whatever a kill cuts short is completed at the next start.
+A stopping daemon completes the sessions that have already ended, and the one interrupted session recovery is working on, before it exits. Recovery starts no further session after the stop. Whatever a kill cuts short is completed at the next start.
 
 ## Configuration
 
@@ -138,7 +138,7 @@ The contract:
 - **`output_dir` has to be yours alone.** With a hook configured, mimi creates it at 0700 at startup rather than at the first meeting, and then checks it: if it was already there and is owned by another user, is writable by group or other, or hands write access to anybody through an extended ACL, `on_complete` is refused at startup and mimi exits non-zero. Every directory on the way to it is checked too, and has to be owned by you or by root and closed to everyone else - a directory somebody else can rename away is one they can put their own in place of, which needs no write access to the directory mimi judged. A shared parent that is sticky (`/tmp`, `/Users/Shared`) passes: sticky is what stops anybody but the owner from renaming what is inside it. The directory it accepts is the one it then records into and delivers from, symlinks resolved once at startup, so a link on the way to it cannot be repointed after the check. The hook hands over whatever pending sidecars name, and in a directory somebody else can write that is no longer only what mimi recorded.
 - **A stopping daemon does not wait for the command.** Ctrl-C, `launchctl` stop or an upgrade kills the in-flight run's process group the same way the timeout does, and nothing is flushed on the way out: the recording stays `pending` and the next start hands it over again.
 
-Delivery state lives in the sidecar and nowhere else. A recording that completes under a configured hook carries `"on_complete": {"state": "pending"}` from the moment its sidecar is written, and `{"state": "done", "at": "2026-08-30T15:04:19+02:00"}` after the run that exited 0. At every start mimi scans `output_dir` for sidecars still `pending` and queues them oldest first, so a recording survives a hook that never succeeded, a daemon that was stopped, and a reboot.
+Delivery state lives in the sidecar and nowhere else. A recording that recovery completes is handed over only when a hook was configured both when its session started and when it was recovered, otherwise its sidecar carries no `on_complete` field (see Recovery). A recording that completes under a configured hook carries `"on_complete": {"state": "pending"}` from the moment its sidecar is written, and `{"state": "done", "at": "2026-08-30T15:04:19+02:00"}` after the run that exited 0. At every start mimi scans `output_dir` for sidecars still `pending` and queues them oldest first, so a recording survives a hook that never succeeded, a daemon that was stopped, and a reboot.
 
 Two consequences worth knowing:
 
@@ -198,7 +198,7 @@ Grant whatever macOS prompts for on the first recorded session. If no prompt app
 
 ## Logs
 
-Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks, one line of ring buffer statistics per session - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
+Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks, one line of ring buffer statistics per session, one event for each interrupted session recovery completes or leaves alone, one warning at start that names the `*.aac.partial` files without a start record - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
 
 ## Development
 

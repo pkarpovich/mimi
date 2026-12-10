@@ -219,6 +219,50 @@ mod tests {
         assert_eq!(seen_at_return, 3);
     }
 
+    struct PanickingSink {
+        gate: Receiver<()>,
+    }
+
+    impl Sink for PanickingSink {
+        fn accept(&self, recording: Recording, _lease: Lease) -> Result<(), SinkError> {
+            let Self { gate } = self;
+            let _ = gate.recv();
+            panic!("{} cannot be completed", recording.label);
+        }
+    }
+
+    #[test]
+    fn a_finisher_that_panics_releases_every_queued_lease_and_still_joins() {
+        let dir = TempDir::new();
+        let TempDir(path) = &dir;
+        let record = StartRecord {
+            started_at: "2026-08-30T14:32:05+02:00".to_owned(),
+            bundle_id: BundleId::new("us.zoom.xos"),
+            label: "zoom".to_owned(),
+            sample_rate: 24_000,
+            channels: 2,
+            hook: CompletionHook::Absent,
+        };
+        let (release, gate) = mpsc::channel();
+        let deferred = Deferred::spawn(PanickingSink { gate });
+        for stem in ["first", "second"] {
+            let (partial, lease) =
+                sink::reserve(path, stem.to_owned(), &record, sink::open_leased).expect("reserve");
+            deferred
+                .accept(recording(partial, stem), lease)
+                .expect("an ending is always taken");
+        }
+
+        drop(release);
+        deferred.join();
+
+        for stem in ["first", "second"] {
+            let record =
+                fs::File::open(path.join(format!("{stem}.json.partial"))).expect("the record");
+            assert_eq!(macos::try_lock(&record), Lock::Taken, "{stem}");
+        }
+    }
+
     #[test]
     fn a_finisher_that_has_stopped_leaves_the_session_for_recovery() {
         let dir = TempDir::new();

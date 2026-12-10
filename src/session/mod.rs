@@ -415,6 +415,8 @@ mod tests {
     };
     use crate::capture::{BlockRef, CaptureError, Formats, Producer, TrackKind};
     use crate::finish::Deferred;
+    use crate::macos::{self, Lock};
+    use crate::sink::LocalFolder;
     use crate::sink::SinkError;
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -989,6 +991,59 @@ mod tests {
                 .count(),
             0,
             "a capture that never started leaves neither the audio nor its start record"
+        );
+    }
+
+    #[test]
+    fn a_session_holds_its_start_record_until_the_sink_has_completed_it() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::new(None);
+        let starts = capture.starts();
+        let sink = LocalFolder::new(None);
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+        let mut settings = settings(dir.path(), Duration::from_millis(10));
+        settings.completion_hook = CompletionHook::Configured;
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the take");
+
+        let (held, described) = thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    settings,
+                    devices("BuiltInMicrophoneDevice"),
+                    &mut capture,
+                    &sink,
+                    incoming,
+                    &shutdown,
+                );
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while starts.load(Ordering::Relaxed) < 1 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut held = None;
+            let mut described = None;
+            for entry in fs::read_dir(dir.path()).expect("the output directory") {
+                let path = entry.expect("an entry").path();
+                if path.to_string_lossy().ends_with(".json.partial") {
+                    let record = fs::File::open(&path).expect("the start record");
+                    held = Some(macos::try_lock(&record));
+                    described = Some(fs::read(&path).expect("the described session"));
+                }
+            }
+            drop(events);
+            (held, described)
+        });
+
+        assert_eq!(held, Some(Lock::HeldByAnother));
+        let described = described.expect("a start record");
+        let record: StartRecord = serde_json::from_slice(&described).expect("a start record");
+        assert_eq!(record.hook, CompletionHook::Configured);
+        assert!(
+            !recording_in_progress(&dir.path()),
+            "completing the session removes its start record"
         );
     }
 
