@@ -4,8 +4,8 @@ version = "0.2.2"
 edition = "2024"
 
 [workspace]
-members = ["crates/speech-protocol", "crates/speech-worker"]
-default-members = [".", "crates/speech-protocol", "crates/speech-worker"]
+members = ["crates/speech-protocol", "crates/speech-worker", "crates/speech-host"]
+default-members = [".", "crates/speech-protocol", "crates/speech-worker", "crates/speech-host"]
 
 [dependencies]
 argh = "0.1.19"

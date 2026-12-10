@@ -221,16 +221,17 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 1: The crate, the tee and the feed
 
-- [ ] verify `git merge-base --is-ancestor origin/main HEAD` and that `src/finish.rs` exists; if either fails, stop and write a `!` line: this plan needs the finalization work on `main` and this branch rebased onto it
-- [ ] note the commit this task starts from in a `+` line of this plan: task 9 compares against it
-- [ ] create `crates/speech-host` (`Cargo.toml`, `src/lib.rs`) with `#![forbid(unsafe_code)]`, add it to `members` and `default-members`
-- [ ] add `Block`, `Ending`, `rate_of`, `tee`, `Tee::offer`, `Tee::close` and `Tap` with the rules of Technical Details
-- [ ] add `Entry`, `Outgoing`, `FeedError` and `Feed` with `block` and `finish`
-- [ ] write tests of the tee: an offer into a full queue returns the block's range and loses nothing else; an offer after the tap is dropped says the feed is gone; a closed tee gives its ending after the queued blocks; a tee dropped without `close` gives no ending
-- [ ] write tests of `rate_of`: 24000.0, 44100.0 and 48000.0 are accepted; 44100.5, NaN, infinity, 0.0, 7999.0 and 192001.0 are refused
-- [ ] write tests of the feed, each decoding the bytes with `speech_protocol::Records` and checking the entries beside them: the first block gives hello then pcm; contiguous blocks give no gap; a hole at the head, in the middle and at the tail each give one gap record with exact ends; a hole longer than `u32::MAX` frames gives consecutive gap records that add up exactly; a block longer than `FRAMES_MAX` is split into contiguous pcm records; `finish` with nothing sent answers nothing
-- [ ] write one test for each `FeedError`
-- [ ] run `mise run check` and the per-task gate - must pass before task 2
+- [x] verify `git merge-base --is-ancestor origin/main HEAD` and that `src/finish.rs` exists; if either fails, stop and write a `!` line: this plan needs the finalization work on `main` and this branch rebased onto it
+- [x] note the commit this task starts from in a `+` line of this plan: task 9 compares against it
+- [x] create `crates/speech-host` (`Cargo.toml`, `src/lib.rs`) with `#![forbid(unsafe_code)]`, add it to `members` and `default-members`
+- [x] add `Block`, `Ending`, `rate_of`, `tee`, `Tee::offer`, `Tee::close` and `Tap` with the rules of Technical Details
+- [x] add `Entry`, `Outgoing`, `FeedError` and `Feed` with `block` and `finish`
+- [x] write tests of the tee: an offer into a full queue returns the block's range and loses nothing else; an offer after the tap is dropped says the feed is gone; a closed tee gives its ending after the queued blocks; a tee dropped without `close` gives no ending
+- [x] write tests of `rate_of`: 24000.0, 44100.0 and 48000.0 are accepted; 44100.5, NaN, infinity, 0.0, 7999.0 and 192001.0 are refused
+- [x] write tests of the feed, each decoding the bytes with `speech_protocol::Records` and checking the entries beside them: the first block gives hello then pcm; contiguous blocks give no gap; a hole at the head, in the middle and at the tail each give one gap record with exact ends; a hole longer than `u32::MAX` frames gives consecutive gap records that add up exactly; a block longer than `FRAMES_MAX` is split into contiguous pcm records; `finish` with nothing sent answers nothing
+- [x] write one test for each `FeedError`
+- [x] run `mise run check` and the per-task gate - must pass before task 2
++ task 1 started from commit 2053f06277625ee6c39e42feb8f7b65dbded053c: task 9 compares against it
 
 ### Task 2: The ledger and the monitor
 

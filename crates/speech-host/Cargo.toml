@@ -1,0 +1,9 @@
+[package]
+name = "speech-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+speech-protocol = { path = "../speech-protocol" }
+thiserror = "2.0.20"
