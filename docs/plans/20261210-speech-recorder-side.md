@@ -235,12 +235,12 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 2: The ledger and the monitor
 
-- [ ] add `Ledger` with the entering of an `Entry` and the `GAPS_MAX` bound, and `Monitor`, `Event` and `Violation` with the rules of Technical Details
-- [ ] write a test of a whole valid session: entries and lines interleaved as a worker would answer them - ready, phrases on both lanes, a gap, more phrases, bye
-- [ ] write one rejection test each: `ready` before hello was entered, a line before `ready`, a wrong protocol, a second `ready`, a lane of 2, `start` not below `end`, an `end` past the highest pcm end entered, an id that repeats, an id that goes down, a phrase that starts before the previous one of its lane ended, a phrase that ends past the start of a gap still waiting, a phrase that starts before the end of the last acknowledged gap, a gap line with no gap waiting, a gap line that differs from the waiting one by one frame, `bye` before end was entered, `bye` at another position, `bye` with a gap still waiting, a line after `bye`
-- [ ] write a test that a phrase is refused while its pcm is not entered and accepted once it is, with nothing else changed: this is the order the feed thread must keep
-- [ ] write a test that entering gap number `GAPS_MAX + 1` is refused
-- [ ] run `mise run check` and the per-task gate - must pass before task 3
+- [x] add `Ledger` with the entering of an `Entry` and the `GAPS_MAX` bound, and `Monitor`, `Event` and `Violation` with the rules of Technical Details
+- [x] write a test of a whole valid session: entries and lines interleaved as a worker would answer them - ready, phrases on both lanes, a gap, more phrases, bye
+- [x] write one rejection test each: `ready` before hello was entered, a line before `ready`, a wrong protocol, a second `ready`, a lane of 2, `start` not below `end`, an `end` past the highest pcm end entered, an id that repeats, an id that goes down, a phrase that starts before the previous one of its lane ended, a phrase that ends past the start of a gap still waiting, a phrase that starts before the end of the last acknowledged gap, a gap line with no gap waiting, a gap line that differs from the waiting one by one frame, `bye` before end was entered, `bye` at another position, `bye` with a gap still waiting, a line after `bye`
+- [x] write a test that a phrase is refused while its pcm is not entered and accepted once it is, with nothing else changed: this is the order the feed thread must keep
+- [x] write a test that entering gap number `GAPS_MAX + 1` is refused
+- [x] run `mise run check` and the per-task gate - must pass before task 3
 
 ### Task 3: The transcript
 

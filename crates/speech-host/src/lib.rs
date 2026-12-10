@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 
 mod feed;
+mod ledger;
+mod monitor;
 mod tee;
 
 pub use feed::{Entry, Feed, FeedError, Outgoing};
+pub use ledger::{GAPS_MAX, Ledger, LedgerError, Span};
+pub use monitor::{Event, Lane, Monitor, Violation};
 pub use tee::{Block, Ending, Offer, TEE_SLOTS, Taken, Tap, Tee, rate_of, tee};
