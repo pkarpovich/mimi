@@ -304,15 +304,17 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 8: The switch and the wiring
 
-- [ ] add `live_transcript` to `Config` (default off, an enum in code) and to `--check-config`'s output if it lists keys
-- [ ] add the `Transcripts` trait to `session`, make `session::run` generic over it, begin a transcript in `start_session` after `capture.start` succeeded, and pass the `Tee` to the writer
-- [ ] in `main`, resolve `mimi-speech` beside the executable, build the registry when the switch is on and the worker exists, log one warning when the switch is on and the worker is missing, and add the bounded close to `run_until_exit` after `shutdown.request()`
-- [ ] write config tests: the key absent, `true`, `false`, and a wrong type
-- [ ] write a session test with a fake `Transcripts`: a session begins one transcript with the session's partial and start time; a failed `capture.start` begins none
-- [ ] write a session test that the next session starts while a fake transcript of the previous one is still held open by a gate
-- [ ] write a test that the production `Transcripts` returns while the creation of the transcript is held by a gate
-- [ ] extend the exit order test: the speech close runs after the flag is raised and before the join of the sink
-- [ ] run `mise run check` and the per-task gate - must pass before task 9
+- [x] add `live_transcript` to `Config` (default off, an enum in code) and to `--check-config`'s output if it lists keys
+- [x] add the `Transcripts` trait to `session`, make `session::run` generic over it, begin a transcript in `start_session` after `capture.start` succeeded, and pass the `Tee` to the writer
+- [x] in `main`, resolve `mimi-speech` beside the executable, build the registry when the switch is on and the worker exists, log one warning when the switch is on and the worker is missing, and add the bounded close to `run_until_exit` after `shutdown.request()`
+- [x] write config tests: the key absent, `true`, `false`, and a wrong type
+- [x] write a session test with a fake `Transcripts`: a session begins one transcript with the session's partial and start time; a failed `capture.start` begins none
+- [x] write a session test that the next session starts while a fake transcript of the previous one is still held open by a gate
+- [x] write a test that the production `Transcripts` returns while the creation of the transcript is held by a gate
+- [x] extend the exit order test: the speech close runs after the flag is raised and before the join of the sink
+- [x] run `mise run check` and the per-task gate - must pass before task 9
++ the production `Transcripts` is `LiveTranscripts` in the new module `src/speech.rs`: task 10 adds it to the module layout of `CLAUDE.md`
++ the supervisor reads its clock before it creates the transcript, so the test of `begin` holds the creation through the clock
 
 ### Task 9: Verify acceptance criteria
 

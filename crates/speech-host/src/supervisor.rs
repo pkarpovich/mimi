@@ -232,6 +232,7 @@ fn control(settings: Settings, tap: Tap, clock: Clock, channels: Channels, gates
         end: before_end,
     } = gates;
 
+    let epoch = clock();
     let mut transcript = match Transcript::create(&partial, started_at) {
         Ok(transcript) => transcript,
         Err(error) => {
@@ -270,7 +271,7 @@ fn control(settings: Settings, tap: Tap, clock: Clock, channels: Channels, gates
         rate: OnceLock::new(),
         abandoned: AtomicBool::new(false),
         writing_since: AtomicU64::new(IDLE),
-        epoch: clock(),
+        epoch,
         clock,
     });
     let feeder = thread::spawn({

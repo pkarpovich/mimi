@@ -3,7 +3,7 @@ mod decide;
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, SecondsFormat};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
+use speech_host::Tee;
 use tracing::{error, info, warn};
 
 use crate::activity::{ActivityEvent, BundleId, Devices};
@@ -28,6 +29,19 @@ const IDLE_TICK: Duration = Duration::from_millis(200);
 pub const RECOVERY: Duration = Duration::from_secs(2);
 
 pub use decide::{Decider, SessionCommand, SessionStart};
+
+/// Transcripts is where a session gets the writer's end of its live transcript.
+pub trait Transcripts {
+    /// begin starts the transcript of the recording at `partial` without blocking, if it gets one.
+    fn begin(&mut self, partial: &Path, started_at: &str) -> Option<Tee>;
+}
+
+impl<T: Transcripts> Transcripts for Option<T> {
+    fn begin(&mut self, partial: &Path, started_at: &str) -> Option<Tee> {
+        let transcripts = self.as_mut()?;
+        transcripts.begin(partial, started_at)
+    }
+}
 
 /// Settings is what the run loop needs from configuration to record a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +143,7 @@ pub fn run(
     devices: Devices,
     capture: &mut impl Capture,
     sink: &impl Sink,
+    transcripts: &mut impl Transcripts,
     events: Receiver<ActivityEvent>,
     shutdown: &Shutdown,
 ) {
@@ -168,7 +183,8 @@ pub fn run(
         for command in decider.observe(&event, now) {
             match command {
                 SessionCommand::Start(start) => {
-                    session = start_session(capture, &devices, &mut output, start.clone());
+                    session =
+                        start_session(capture, &devices, &mut output, transcripts, start.clone());
                     recovery = match &session {
                         Some(_) => Recovery::None,
                         None => Recovery::Start(start),
@@ -200,7 +216,14 @@ pub fn run(
 
         if now >= recover_at {
             recover_at = now + RECOVERY;
-            recover(capture, &devices, &mut output, &mut session, &mut recovery);
+            recover(
+                capture,
+                &devices,
+                &mut output,
+                transcripts,
+                &mut session,
+                &mut recovery,
+            );
         }
     }
 
@@ -211,6 +234,7 @@ fn start_session(
     capture: &mut impl Capture,
     devices: &Devices,
     output: &mut Output,
+    transcripts: &mut impl Transcripts,
     start: SessionStart,
 ) -> Option<Session> {
     let SessionStart { bundle_id, label } = start;
@@ -258,12 +282,13 @@ fn start_session(
         lease.discard();
         return None;
     }
+    let tee = transcripts.begin(&partial, &record.started_at);
     let writer = writer::spawn(
         WriterSettings {
             path: partial.clone(),
             sample_rate: *sample_rate,
             bit_rate: *bit_rate,
-            tee: None,
+            tee,
         },
         consumer,
         capture.formats(),
@@ -369,13 +394,15 @@ fn recover(
     capture: &mut impl Capture,
     devices: &Devices,
     output: &mut Output,
+    transcripts: &mut impl Transcripts,
     session: &mut Option<Session>,
     recovery: &mut Recovery,
 ) {
     match recovery {
         Recovery::None => {}
         Recovery::Start(start) => {
-            let Some(started) = start_session(capture, devices, output, start.clone()) else {
+            let Some(started) = start_session(capture, devices, output, transcripts, start.clone())
+            else {
                 return;
             };
             *session = Some(started);
@@ -414,6 +441,8 @@ mod tests {
     use std::sync::atomic::{AtomicU32, AtomicUsize};
     use std::sync::mpsc;
     use std::thread;
+
+    use speech_host::{Ending, TEE_SLOTS, Taken, Tap, tee};
 
     use super::*;
     use crate::activity::poller::poll;
@@ -611,6 +640,179 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakeTranscripts {
+        begun: Vec<(PathBuf, String)>,
+        taps: Vec<Tap>,
+    }
+
+    impl Transcripts for FakeTranscripts {
+        fn begin(&mut self, partial: &Path, started_at: &str) -> Option<Tee> {
+            let (tee, tap) = tee(TEE_SLOTS);
+            self.begun
+                .push((partial.to_path_buf(), started_at.to_owned()));
+            self.taps.push(tap);
+            Some(tee)
+        }
+    }
+
+    struct HeldTranscripts {
+        gate: Option<mpsc::Receiver<()>>,
+        ended: mpsc::Sender<()>,
+    }
+
+    impl Transcripts for HeldTranscripts {
+        fn begin(&mut self, _partial: &Path, _started_at: &str) -> Option<Tee> {
+            let (tee, tap) = tee(TEE_SLOTS);
+            let gate = self.gate.take()?;
+            let ended = self.ended.clone();
+            thread::spawn(move || {
+                let _ = gate.recv_timeout(Duration::from_secs(20));
+                while !is_end(tap.take(Duration::from_secs(1))) {}
+                let _ = ended.send(());
+            });
+            Some(tee)
+        }
+    }
+
+    fn is_end(taken: Taken) -> bool {
+        match taken {
+            Taken::Ended(_) => true,
+            Taken::Block(_) | Taken::Idle => false,
+        }
+    }
+
+    #[test]
+    fn a_session_begins_one_transcript_and_hands_its_tee_to_the_writer() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::new(None);
+        let sink = FakeSink::default();
+        let mut transcripts = FakeTranscripts::default();
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the take");
+        drop(events);
+
+        run(
+            settings(dir.path(), Duration::from_millis(10)),
+            devices("BuiltInMicrophoneDevice"),
+            &mut capture,
+            &sink,
+            &mut transcripts,
+            incoming,
+            &shutdown,
+        );
+
+        let accepted = sink.accepted();
+        assert_eq!(accepted.len(), 1);
+        let FakeTranscripts { begun, taps } = transcripts;
+        assert_eq!(
+            begun,
+            vec![(
+                accepted[0].partial.clone(),
+                accepted[0]
+                    .started_at
+                    .to_rfc3339_opts(SecondsFormat::Secs, false)
+            )]
+        );
+        assert_eq!(
+            taps[0].take(Duration::ZERO),
+            Taken::Ended(Some(Ending::Whole { position: 0 })),
+            "the writer closed the tee it was handed"
+        );
+    }
+
+    #[test]
+    fn a_capture_that_does_not_start_begins_no_transcript() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::failing_to_start(CaptureError::NoOutputDevice);
+        let sink = FakeSink::default();
+        let mut transcripts = FakeTranscripts::default();
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the take");
+        drop(events);
+
+        run(
+            settings(dir.path(), Duration::from_millis(10)),
+            devices("BuiltInMicrophoneDevice"),
+            &mut capture,
+            &sink,
+            &mut transcripts,
+            incoming,
+            &shutdown,
+        );
+
+        assert_eq!(capture.starts.load(Ordering::Relaxed), 1);
+        assert!(transcripts.begun.is_empty());
+    }
+
+    #[test]
+    fn a_transcript_still_held_open_does_not_keep_the_next_session_from_starting() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::new(None);
+        let starts = capture.starts();
+        let sink = FakeSink::default();
+        let (release, gate) = mpsc::channel();
+        let (ended, endings) = mpsc::channel();
+        let mut transcripts = HeldTranscripts {
+            gate: Some(gate),
+            ended,
+        };
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the first take");
+        events
+            .send(ActivityEvent::InputReleased(process(InputState::Idle)))
+            .expect("send the release");
+
+        let (first_ended, started, held) = thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    settings(dir.path(), Duration::from_millis(10)),
+                    devices("BuiltInMicrophoneDevice"),
+                    &mut capture,
+                    &sink,
+                    &mut transcripts,
+                    incoming,
+                    &shutdown,
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while sink.accepted().is_empty() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let first_ended = !sink.accepted().is_empty();
+            events
+                .send(ActivityEvent::InputTaken(process(InputState::Running)))
+                .expect("send the second take");
+            while starts.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let started = starts.load(Ordering::Relaxed);
+            let held = endings.try_recv();
+            shutdown.request();
+            drop(events);
+            (first_ended, started, held)
+        });
+        drop(release);
+
+        assert!(first_ended, "the first session ended");
+        assert_eq!(started, 2);
+        assert_eq!(held, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(endings.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
+
     struct FakeActivity {
         processes: Vec<Vec<AudioProcess>>,
         devices: Vec<Devices>,
@@ -745,6 +947,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
@@ -836,6 +1039,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
@@ -877,6 +1081,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
@@ -921,6 +1126,7 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
+            &mut FakeTranscripts::default(),
             incoming,
             &shutdown,
         );
@@ -953,6 +1159,7 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
+            &mut FakeTranscripts::default(),
             incoming,
             &shutdown,
         );
@@ -986,6 +1193,7 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
+            &mut FakeTranscripts::default(),
             incoming,
             &shutdown,
         );
@@ -1022,6 +1230,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
@@ -1074,6 +1283,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
@@ -1126,6 +1336,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
@@ -1175,6 +1386,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
@@ -1227,6 +1439,7 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
+            &mut FakeTranscripts::default(),
             incoming,
             &shutdown,
         );
@@ -1259,6 +1472,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
@@ -1304,6 +1518,7 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
+                    &mut FakeTranscripts::default(),
                     incoming,
                     &shutdown,
                 );
