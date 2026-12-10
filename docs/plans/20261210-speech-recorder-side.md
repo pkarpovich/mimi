@@ -244,10 +244,11 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 3: The transcript
 
-- [ ] add the transcript line type (serde, tagged by `kind`) and `Transcript`: `create` with `create_new` at 0600 that writes the `start` line, `write` of one line with a flush, the `TRANSCRIPT_MAX` limit that the `end` line is exempt from, and the stem rule (the partial's name without `.aac.partial`)
-- [ ] write golden-string tests of every line, with milliseconds from `millis` at 24000 and 44100 Hz
-- [ ] write tests: the file has mode 0600 and starts with the `start` line; a name that is taken is refused and the existing file is untouched; a write that would pass the limit is refused and the file keeps its earlier lines; the `end` line is written after that refusal
-- [ ] run `mise run check` and the per-task gate - must pass before task 4
+- [x] add the transcript line type (serde, tagged by `kind`) and `Transcript`: `create` with `create_new` at 0600 that writes the `start` line, `write` of one line with a flush, the `TRANSCRIPT_MAX` limit that the `end` line is exempt from, and the stem rule (the partial's name without `.aac.partial`)
+- [x] write golden-string tests of every line, with milliseconds from `millis` at 24000 and 44100 Hz
+- [x] write tests: the file has mode 0600 and starts with the `start` line; a name that is taken is refused and the existing file is untouched; a write that would pass the limit is refused and the file keeps its earlier lines; the `end` line is written after that refusal
+- [x] run `mise run check` and the per-task gate - must pass before task 4
++ the reasons of the `end` line are the enum `Reason` inside `Outcome`, and `TranscriptLine::heard(event, rate)` turns an event of the monitor into its line: task 4 uses both
 
 ### Task 4: The supervisor
 

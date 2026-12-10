@@ -1,9 +1,11 @@
+use serde::Serialize;
 use speech_protocol::{Line, PROTOCOL};
 use thiserror::Error;
 
 use crate::ledger::{Ledger, Sent, Span};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Lane {
     Microphone,
     System,
