@@ -98,10 +98,10 @@
 
 ### Task 6: words
 
-- [ ] `src/words.rs`: `pub struct Vocabulary` read from `vocab.txt`: exactly 1024 lines, one piece per line, id is the line number from 0. Any other count is an error
-- [ ] `pub struct Words` per lane: `push(&mut self, tokens: &[Token]) -> Option<Held>`, called once for every encoded packet and never for a record, and `finish(&mut self, tokens: &[Token]) -> Option<Held>`, `Held { first: u64, last: u64, text: String }`, as in "Words"
-- [ ] tests with a small vocabulary written in the test: a word at the end of a packet waits for the next piece that starts a word. A packet without tokens releases what is held, and a piece without the word mark that comes after it is released later with no space in front, so the two texts concatenated are the word. Punctuation without the word mark stays with its word. Id 0 is written as `⁇` between spaces. A text that starts a word starts with a space. More than 64 held pieces are released without a word start. `finish` releases the held pieces and its own tokens as one, and a second `finish` gives nothing
-- [ ] run the gate
+- [x] `src/words.rs`: `pub struct Vocabulary` read from `vocab.txt`: exactly 1024 lines, one piece per line, id is the line number from 0. Any other count is an error
+- [x] `pub struct Words` per lane: `push(&mut self, tokens: &[Token]) -> Option<Held>`, called once for every encoded packet and never for a record, and `finish(&mut self, tokens: &[Token]) -> Option<Held>`, `Held { first: u64, last: u64, text: String }`, as in "Words"
+- [x] tests with a small vocabulary written in the test: a word at the end of a packet waits for the next piece that starts a word. A packet without tokens releases what is held, and a piece without the word mark that comes after it is released later with no space in front, so the two texts concatenated are the word. Punctuation without the word mark stays with its word. Id 0 is written as `⁇` between spaces. A text that starts a word starts with a space. More than 64 held pieces are released without a word start. `finish` releases the held pieces and its own tokens as one, and a second `finish` gives nothing
+- [x] run the gate
 
 ### Task 7: a unit's place on the timeline
 

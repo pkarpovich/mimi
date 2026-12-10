@@ -6,4 +6,5 @@ pub mod greedy;
 pub mod inert;
 pub mod mel;
 pub mod resample;
+pub mod words;
 pub mod worker;
