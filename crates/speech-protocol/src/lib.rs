@@ -1,6 +1,15 @@
 #![forbid(unsafe_code)]
 
+mod hello;
+mod lines;
+mod records;
+
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub use hello::{Hello, PROTOCOL, RATE_MAX, RATE_MIN, Rate};
+pub use lines::{LINE_MAX, Line, LineError, Lines};
+pub use records::{Record, Records};
 
 pub const MAGIC: [u8; 4] = *b"mimi";
 pub const HEADER_LEN: usize = 24;
@@ -10,7 +19,8 @@ pub const LANES_MAX: u8 = 8;
 const SAMPLE_LEN: u32 = 4;
 
 /// Lanes is the number of interleaved channels in a pcm payload, from 1 to `LANES_MAX`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
 pub struct Lanes(u8);
 
 impl Lanes {
@@ -25,6 +35,29 @@ impl Lanes {
         let Self(count) = self;
         count
     }
+}
+
+impl TryFrom<u8> for Lanes {
+    type Error = String;
+
+    fn try_from(count: u8) -> Result<Self, Self::Error> {
+        let Some(lanes) = Self::new(count) else {
+            return Err(format!("{count} lanes are out of range"));
+        };
+        Ok(lanes)
+    }
+}
+
+impl From<Lanes> for u8 {
+    fn from(lanes: Lanes) -> Self {
+        lanes.get()
+    }
+}
+
+/// millis converts a position to milliseconds, rounding down.
+pub fn millis(frames: u64, rate: u32) -> Option<u64> {
+    let millis = (u128::from(frames) * 1000).checked_div(u128::from(rate))?;
+    u64::try_from(millis).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +113,12 @@ pub enum RecordError {
     },
     #[error("{frames} frames at position {position} end past the last position")]
     RangeOverflow { position: u64, frames: u32 },
+    #[error("a second hello record arrived")]
+    SecondHello,
+    #[error("the hello payload does not decode: {0}")]
+    HelloPayload(String),
+    #[error("the stream ends inside a record")]
+    Truncated,
 }
 
 /// Header is the fixed 24-byte start of every record the recorder sends.
@@ -338,6 +377,21 @@ mod tests {
         assert_eq!(Lanes::new(1).map(Lanes::get), Some(1));
         assert_eq!(Lanes::new(LANES_MAX).map(Lanes::get), Some(LANES_MAX));
         assert_eq!(Lanes::new(LANES_MAX + 1), None);
+    }
+
+    #[test]
+    fn millis_rounds_down_at_the_common_rates() {
+        assert_eq!(millis(0, 24_000), Some(0));
+        assert_eq!(millis(36_000, 24_000), Some(1_500));
+        assert_eq!(millis(44_099, 44_100), Some(999));
+        assert_eq!(millis(48_047, 48_000), Some(1_000));
+    }
+
+    #[test]
+    fn millis_never_wraps() {
+        assert_eq!(millis(u64::MAX, 8_000), Some(u64::MAX / 8));
+        assert_eq!(millis(1, 0), None);
+        assert_eq!(millis(u64::MAX, 1), None);
     }
 
     #[test]

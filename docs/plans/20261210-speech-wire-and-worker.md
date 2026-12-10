@@ -226,18 +226,18 @@ The worker's place at run time, for the next plan and for nothing in this one: b
 
 ### Task 2: Hello, the record decoder and the lines
 
-- [ ] add the hello type (serde), its limits on `rate` and `lanes`, and its encoding to and from the payload of a hello record, ignoring unknown fields
-- [ ] add `Records` with the one-item contract of Technical Details: a call answers the bytes consumed and at most one of hello, pcm (position, frames, samples), gap and end; `finish` tells a clean boundary from a truncated stream
-- [ ] add the line type (serde, tagged by `kind`), its encoding to bytes with the newline, and `Lines` with the same one-item contract, which refuses an over-long line as soon as `LINE_MAX` is passed and whose `finish` reports an unterminated line
-- [ ] add `millis(frames, rate) -> Option<u64>`
-- [ ] write golden-byte tests of a hello record and of each line
-- [ ] write a test that `Records` yields the same records whether the stream is fed whole, one byte at a time, or split inside a header and inside a payload
-- [ ] write a test that `Records` refuses a pcm record before hello and a second hello with a different lane count
-- [ ] write tests that `finish` reports a clean boundary after whole records, and a truncated stream after a cut inside a header and after a cut inside a payload
-- [ ] write tests of hello: an unknown field is accepted; `rate` below `RATE_MIN` and above `RATE_MAX`, `lanes` of 0 and of 9, invalid JSON and a payload that is not UTF-8 are refused
-- [ ] write tests of `Lines`: several lines in one slice handed back one per call, one line across several slices, a line of exactly `LINE_MAX` bytes accepted, one byte more refused before its newline arrives, bytes without a newline reported by `finish`, a line that is not UTF-8, an unknown `kind`, an unknown field accepted
-- [ ] write tests of `millis` at 24000, 44100 and 48000 Hz and at 0 frames, that `u64::MAX` frames at 8000 Hz answer `u64::MAX / 8`, and that a rate of 0 and `u64::MAX` frames at a rate of 1 both answer `None`
-- [ ] run `mise run check` and the per-task gate - must pass before task 3
+- [x] add the hello type (serde), its limits on `rate` and `lanes`, and its encoding to and from the payload of a hello record, ignoring unknown fields
+- [x] add `Records` with the one-item contract of Technical Details: a call answers the bytes consumed and at most one of hello, pcm (position, frames, samples), gap and end; `finish` tells a clean boundary from a truncated stream
+- [x] add the line type (serde, tagged by `kind`), its encoding to bytes with the newline, and `Lines` with the same one-item contract, which refuses an over-long line as soon as `LINE_MAX` is passed and whose `finish` reports an unterminated line
+- [x] add `millis(frames, rate) -> Option<u64>`
+- [x] write golden-byte tests of a hello record and of each line
+- [x] write a test that `Records` yields the same records whether the stream is fed whole, one byte at a time, or split inside a header and inside a payload
+- [x] write a test that `Records` refuses a pcm record before hello and a second hello with a different lane count
+- [x] write tests that `finish` reports a clean boundary after whole records, and a truncated stream after a cut inside a header and after a cut inside a payload
+- [x] write tests of hello: an unknown field is accepted; `rate` below `RATE_MIN` and above `RATE_MAX`, `lanes` of 0 and of 9, invalid JSON and a payload that is not UTF-8 are refused
+- [x] write tests of `Lines`: several lines in one slice handed back one per call, one line across several slices, a line of exactly `LINE_MAX` bytes accepted, one byte more refused before its newline arrives, bytes without a newline reported by `finish`, a line that is not UTF-8, an unknown `kind`, an unknown field accepted
+- [x] write tests of `millis` at 24000, 44100 and 48000 Hz and at 0 frames, that `u64::MAX` frames at 8000 Hz answer `u64::MAX / 8`, and that a rate of 0 and `u64::MAX` frames at a rate of 1 both answer `None`
+- [x] run `mise run check` and the per-task gate - must pass before task 3
 
 ### Task 3: The inert worker
 
