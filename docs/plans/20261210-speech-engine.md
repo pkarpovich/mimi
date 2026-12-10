@@ -2,7 +2,7 @@
 
 ## Overview
 
-- `mimi-speech` gets a real engine: GigaAM-v4 RNN-T in streaming mode, run through ONNX Runtime on the CPU, 640 ms of context. With it the live transcript `<stem>.live.jsonl` carries what was said, per lane. The worker holds a word for at most two packets of 640 ms after the engine produced it (a replay of saved runs: p50 0.64 s, p95 1.28 s). The delay from the microphone to the file is measured in a real meeting after this plan, not promised by it.
+- `mimi-speech` gets a real engine: GigaAM-v4 RNN-T in streaming mode, run through ONNX Runtime on the CPU, 640 ms of context. With it the live transcript `<stem>.live.jsonl` carries what was said, per lane. The worker holds a word until the next word starts or a packet brings no token. In a replay of saved runs that was 0.64 s in the median, 1.28 s at the 95th percentile and 1.92 s at most. These are measurements: the only bound is that a word in progress is released once it is longer than 64 pieces. The delay from the microphone to the file is measured in a real meeting after this plan, not promised by it.
 - The inert engine of the wire step stays. It is one implementation of an `Engine` trait and keeps the protocol and supervisor tests independent of any model.
 - The model is not in the bundle and mimi never downloads it. One script builds a model directory on the user's machine. A missing or broken model ends a transcript as incomplete with the reason `no model`. It never touches the recording.
 - Measured before this plan, with a throwaway Rust program on this machine (M1 Max, load average above 30): the loop below gives token ids and token frames identical to the vendor's Python loop on a 29 s synthetic clip, 9.2 times real time per lane with two lanes in turn, a peak footprint of 1.10 GB, 3.2 s to load, and a statically linked binary of 27.6 MB. The same program with the library's default device policy: 7.5 s to load, 6.4 times real time, 1.26 GB.
@@ -161,6 +161,7 @@
 + parity on the final code: load 3.3 s, 9.4 times real time per lane, peak footprint 1.11 GB (`/usr/bin/time -l`), binary 28.3 MB. Not measured again: the comparison with the default device policy
 + the word hold, simulated from `parity/tokens.json`: 72, 101 and 11 pieces waited 0, 1 and 2 packets (p50 0.64 s, p95 1.28 s)
 ! "at most two packets" is not enforced: "Words" releases nothing while each next packet brings only continuation pieces of the last word, and the limit of 64 pieces does not act when a word start is held. The hold ends at the next word start or at a packet without tokens. For the user: reword the Overview or add a cap to "Words"
++ resolved after the run, both ways: the Overview states the hold as a measurement, and the limit of 64 pieces now counts the word in progress, with or without a word start in it
 
 ### Task 13: documentation
 
@@ -229,7 +230,7 @@
 ### Words
 
 - A piece that starts with `▁` (U+2581) starts a word.
-- `push(tokens)` is one encoded packet. The tokens join what is held. With no new tokens, everything held is released: the speaker may have stopped, and the last word must not wait for the next one. Otherwise everything before the last word-starting piece is released, and that piece with what follows it stays held. If no held piece starts a word, nothing is released, unless more than 64 pieces are held: then all of them are.
+- `push(tokens)` is one encoded packet. The tokens join what is held. With no new tokens, everything held is released: the speaker may have stopped, and the last word must not wait for the next one. Otherwise everything before the last word-starting piece is released, and that piece with what follows it stays held. The word in progress is what stays held, or everything held when no held piece starts a word. Once it is longer than 64 pieces, everything held is released.
 - `finish(tokens)` releases the held pieces and the tokens together as one release.
 - A release is `Held { first, last, text }`: the frames of its first and last token, and the text: the pieces joined, every `▁` replaced by a space, id 0 written as ` ⁇ `. Nothing is trimmed. So the texts of one lane, written one after another with nothing between them, are exactly what the vendor's decoder gives for the lane, and a word that a silent packet cut in two is whole again for the reader. A release with no pieces is not returned.
 

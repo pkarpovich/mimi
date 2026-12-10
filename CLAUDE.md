@@ -113,7 +113,7 @@ GigaAM-v4 RNN-T in streaming mode, on the CPU through ONNX Runtime. The model is
 
 **No LTO while `ort` is at `=2.0.0-rc.15`.** pykeio/ort#681 reports that the release link fails under LTO on macOS. It was not reproduced here.
 
-**A word waits for the next one.** `words.rs` releases what stands before the last piece that starts a word, and everything when a packet brings no token. Measured as a replay of the parity clip's tokens: a piece was held 0.64 s in the median and 1.28 s at the 95th percentile. That is not a bound: while each packet brings only continuation pieces the hold goes on, and the limit of 64 pieces acts only when no held piece starts a word.
+**A word waits for the next one.** `words.rs` releases what stands before the last piece that starts a word, and everything when a packet brings no token. Measured as a replay of the parity clip's tokens: a piece was held 0.64 s in the median and 1.28 s at the 95th percentile. That is not a bound: while each packet brings only continuation pieces the hold goes on. The one bound is on the word in progress, with or without a piece that starts it: once it is longer than 64 pieces everything held is released.
 
 **Only the host makes gaps.** The monitor refuses a `gap` line the host did not ask for, so a worker that falls behind never drops audio: the backlog blocks at 10 s of audio, the feed's write stops, the tee fills and the host writes the gap record.
 

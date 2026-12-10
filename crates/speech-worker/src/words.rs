@@ -87,17 +87,16 @@ impl Words {
         }
         self.held.extend_from_slice(tokens);
 
-        let mut word_start = None;
+        let mut word = 0;
         for (index, token) in self.held.iter().enumerate() {
             if self.vocabulary.starts_word(token) {
-                word_start = Some(index);
+                word = index;
             }
         }
-        match word_start {
-            Some(index) => self.release(index),
-            None if self.held.len() > HELD_MAX => self.release(self.held.len()),
-            None => None,
+        if self.held.len() - word > HELD_MAX {
+            return self.release(self.held.len());
         }
+        self.release(word)
     }
 
     pub fn finish(&mut self, tokens: &[Token]) -> Option<Held> {
@@ -249,6 +248,21 @@ mod tests {
         let released = words.push(&tokens(&[ING], HELD_MAX as u64));
         let text = "ing".repeat(HELD_MAX + 1);
         assert_eq!(released, held(0, HELD_MAX as u64, &text));
+        assert_eq!(words.push(&[]), None);
+    }
+
+    #[test]
+    fn a_word_of_more_than_64_pieces_does_not_wait_for_the_next_word() {
+        let mut words = words();
+        assert_eq!(words.push(&tokens(&[MIR, PRI], 0)), held(0, 0, " мир"));
+
+        for frame in 2..=HELD_MAX as u64 {
+            assert_eq!(words.push(&tokens(&[ING], frame)), None);
+        }
+
+        let released = words.push(&tokens(&[ING], HELD_MAX as u64 + 1));
+        let text = format!(" при{}", "ing".repeat(HELD_MAX));
+        assert_eq!(released, held(1, HELD_MAX as u64 + 1, &text));
         assert_eq!(words.push(&[]), None);
     }
 
