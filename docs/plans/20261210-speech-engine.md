@@ -144,12 +144,12 @@
 
 ### Task 11: the parity command, and the worker in the bundle
 
-- [ ] `crates/speech-worker/examples/parity.rs` and the task `speech-parity` in `.mise.toml` (`cargo run --release -p speech-worker --example parity --`), as in "The parity command"
-- [ ] run `mise run speech-parity`: it passes on this machine
-- [ ] `scripts/bundle.sh`: the worker binary is the file `mimi-speech` next to the main binary it is given. It is copied to `Contents/MacOS/mimi-speech`. Inside the existing branch that signs, it is signed before the bundle with the same options as the bundle (`--force --timestamp --options runtime --sign "$identity"`), with `--identifier dev.pkarpovich.mimi.speech` and no entitlements. A missing worker binary is an error. The script's existing `codesign --verify --strict --deep` covers it
-- [ ] `.github/workflows/ci.yml` and `release.yml`: where `Swatinem/rust-cache@v2` is used, its `cache-directories` input names `~/Library/Caches/ort.pyke.io`, so the downloaded runtime is restored together with `target`
-- [ ] verify locally: `cargo build --release`, then `scripts/bundle.sh` into a directory made by `mktemp -d`, never `/Applications`: the script removes `<out-dir>/Mimi.app` before it writes, and the installed application must not be touched, started or stopped. Sign the worker and the bundle ad hoc with `--options runtime --timestamp=none --sign -` (by hand if the script signs only with a real identity). `codesign --verify --strict --deep` passes on the bundle, `Contents/MacOS/mimi-speech --model /nonexistent` exits 5, and `mise run speech-parity -- --worker <the bundled mimi-speech>` passes: the hardened runtime does not stop ONNX Runtime
-- [ ] run the gate
+- [x] `crates/speech-worker/examples/parity.rs` and the task `speech-parity` in `.mise.toml` (`cargo run --release -p speech-worker --example parity --`), as in "The parity command"
+- [x] run `mise run speech-parity`: it passes on this machine
+- [x] `scripts/bundle.sh`: the worker binary is the file `mimi-speech` next to the main binary it is given. It is copied to `Contents/MacOS/mimi-speech`. Inside the existing branch that signs, it is signed before the bundle with the same options as the bundle (`--force --timestamp --options runtime --sign "$identity"`), with `--identifier dev.pkarpovich.mimi.speech` and no entitlements. A missing worker binary is an error. The script's existing `codesign --verify --strict --deep` covers it
+- [x] `.github/workflows/ci.yml` and `release.yml`: where `Swatinem/rust-cache@v2` is used, its `cache-directories` input names `~/Library/Caches/ort.pyke.io`, so the downloaded runtime is restored together with `target`
+- [x] verify locally: `cargo build --release`, then `scripts/bundle.sh` into a directory made by `mktemp -d`, never `/Applications`: the script removes `<out-dir>/Mimi.app` before it writes, and the installed application must not be touched, started or stopped. Sign the worker and the bundle ad hoc with `--options runtime --timestamp=none --sign -` (by hand if the script signs only with a real identity). `codesign --verify --strict --deep` passes on the bundle, `Contents/MacOS/mimi-speech --model /nonexistent` exits 5, and `mise run speech-parity -- --worker <the bundled mimi-speech>` passes: the hardened runtime does not stop ONNX Runtime
+- [x] run the gate
 
 ### Task 12: verify acceptance
 
@@ -164,6 +164,7 @@
 - [ ] `README.md`: the live transcript needs a model. How to build it with `scripts/speech-model.fish`, where it lives, what it costs while a meeting runs (about 1.1 GB and under half a core at low priority), what a transcript says when the model is absent, and that the audio never leaves the machine
 - [ ] `CLAUDE.md`: the module layout of `speech-worker`, and one section with the rules that were measured: the mel is computed outside the graphs, the context is given as 16 frames and never read from the manifest, state tensors are bound by name, the device policy is set to the CPU on every session, no LTO while `ort` is at rc.15, only the host makes gaps. It also says how the three files in `crates/speech-worker/tests/data` are made, as one command that was run and gave the same bytes: `uv run --no-project --python 3.12 --with-requirements scripts/speech-model/requirements.txt --with "gigaam @ git+https://github.com/salute-developers/GigaAM.git@<the commit in scripts/speech-model.fish>" python -I scripts/speech-model/fixtures.py crates/speech-worker/tests/data`
 - [ ] run the gate
++ since task 11 `Mimi.app` ships the worker: the sentence of `CLAUDE.md` that says it does not, and the one that calls the worker inert, are out of date
 
 ## Technical Details
 

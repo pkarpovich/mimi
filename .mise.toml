@@ -16,3 +16,6 @@ run = [
   "cargo clippy --all-targets -- -D warnings",
   "cargo test",
 ]
+
+[tasks.speech-parity]
+run = "cargo run --release -p speech-worker --example parity --"
