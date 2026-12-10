@@ -11,6 +11,7 @@ use crate::resample::Resampler;
 use crate::words::{Held, Vocabulary, Words};
 
 const NAME: &str = "gigaam-v4";
+const SHORTEST_RUN: usize = 10;
 
 pub trait Acoustics: Scorer {
     type State;
@@ -49,6 +50,7 @@ pub struct Stream<A: Acoustics> {
     state: A::State,
     resampler: Resampler,
     framer: Framer,
+    framed: usize,
     decoder: Decoder,
 }
 
@@ -58,6 +60,7 @@ impl<A: Acoustics> Stream<A> {
             state: acoustics.fresh()?,
             resampler: Resampler::new(rate),
             framer: Framer::default(),
+            framed: 0,
             decoder: Decoder::default(),
         })
     }
@@ -69,7 +72,7 @@ impl<A: Acoustics> Stream<A> {
         samples: &[f32],
     ) -> Result<Vec<Vec<Token>>, EngineError> {
         let samples = self.resampler.push(samples);
-        self.framer.push(&samples);
+        self.framed += self.framer.push(&samples);
 
         let mut packets = Vec::new();
         while self.framer.pending() >= PACKET {
@@ -81,7 +84,10 @@ impl<A: Acoustics> Stream<A> {
     /// Finish answers the tokens of all the audio that is left.
     pub fn finish(&mut self, acoustics: &mut A) -> Result<Vec<Token>, EngineError> {
         let samples = self.resampler.finish();
-        self.framer.push(&samples);
+        self.framed += self.framer.push(&samples);
+        if self.framed < SHORTEST_RUN {
+            return Ok(Vec::new());
+        }
 
         let mut tokens = Vec::new();
         while self.framer.pending() > 0 {
@@ -454,6 +460,26 @@ mod tests {
 
         assert_eq!(tokens, []);
         assert_eq!(acoustics.calls, [call(0, PACKET)]);
+    }
+
+    #[test]
+    fn a_run_too_short_for_a_word_is_not_encoded() {
+        let nine_frames = 320 + 8 * 160;
+        let mut acoustics = Scripted::of(&[vec![]]);
+
+        let mut stream = Stream::new(&acoustics, rate(16_000)).expect("a lane");
+        stream
+            .push(&mut acoustics, &silence(nine_frames, 1))
+            .expect("a push");
+        stream.finish(&mut acoustics).expect("a finish");
+        assert_eq!(acoustics.calls, []);
+
+        let mut stream = Stream::new(&acoustics, rate(16_000)).expect("a lane");
+        stream
+            .push(&mut acoustics, &silence(nine_frames + 160, 1))
+            .expect("a push");
+        stream.finish(&mut acoustics).expect("a finish");
+        assert_eq!(acoustics.calls, [call(1, 10)]);
     }
 
     #[test]

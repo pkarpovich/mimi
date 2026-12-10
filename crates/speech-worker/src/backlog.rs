@@ -189,14 +189,11 @@ mod tests {
     #[test]
     fn a_waiting_producer_learns_that_the_receiver_is_gone() {
         let (sender, receiver) = backlog(1);
-        let shared = Arc::clone(&receiver.shared);
         let producer = thread::spawn(move || {
             sender.push(0, 1).unwrap();
             sender.push(1, 1)
         });
-        while !shared.lock().sender_waits {
-            thread::yield_now();
-        }
+        assert!(receiver.sender_waits_before_it_ends());
         drop(receiver);
         assert_eq!(producer.join().unwrap(), Err(Closed));
     }

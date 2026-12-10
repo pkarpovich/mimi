@@ -191,18 +191,20 @@ mod tests {
 
     #[test]
     fn an_impulse_stays_at_its_time() {
-        let mut signal = vec![0.0; 9600];
-        signal[4800] = 1.0;
+        for rate in [48_000, 44_100, 24_000, 8_000] {
+            let mut signal = vec![0.0; rate as usize / 5];
+            signal[rate as usize / 10] = 1.0;
 
-        let out = resampled(48_000, &signal, 512);
+            let out = resampled(rate, &signal, 512);
 
-        let mut peak = 0;
-        for (n, sample) in out.iter().enumerate() {
-            if sample.abs() > out[peak].abs() {
-                peak = n;
+            let mut peak = 0;
+            for (n, sample) in out.iter().enumerate() {
+                if sample.abs() > out[peak].abs() {
+                    peak = n;
+                }
             }
+            assert!(peak.abs_diff(1600) <= 2, "{rate} Hz, the peak is at {peak}");
         }
-        assert!(peak.abs_diff(1600) <= 2, "the peak is at {peak}");
     }
 
     #[test]

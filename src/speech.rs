@@ -92,6 +92,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -153,6 +154,36 @@ mod tests {
         );
         assert_eq!(program, Path::new("/app/mimi-speech"));
         assert_eq!(arguments, ["--model", "/models/not there"]);
+    }
+
+    #[test]
+    fn beginning_starts_the_worker_with_the_model_directory() {
+        let dir = TempDir::new();
+        let worker = dir.join(WORKER);
+        fs::write(&worker, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").expect("a worker");
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).expect("an executable");
+        let model = dir.join("model");
+        let mut transcripts = LiveTranscripts {
+            supervisors: Supervisors::default(),
+            worker,
+            model: model.clone(),
+            clock: Instant::now,
+        };
+
+        let tee = transcripts.begin(
+            &dir.join("meeting.aac.partial"),
+            "2026-12-10T14:32:05+01:00",
+        );
+
+        let expected = format!("--model\n{}\n", model.display());
+        let arguments = dir.join("mimi-speech.args");
+        let deadline = Instant::now() + WAIT;
+        while fs::read_to_string(&arguments).ok().as_ref() != Some(&expected) {
+            assert!(Instant::now() < deadline, "the worker got other arguments");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(tee);
+        transcripts.close();
     }
 
     #[test]

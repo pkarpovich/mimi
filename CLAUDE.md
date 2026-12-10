@@ -87,7 +87,7 @@ Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and 
 
 **Hello is sent when the rate is known,** which is when the first block of audio exists, so a worker waits for it without a deadline of its own.
 
-**`ready` means hello was accepted.** With `--model` the model opens before the first record is taken, so the load counts against the host's ready timeout, and the reader thread takes audio off the pipe meanwhile. A `gap` line only answers a gap record the recorder sent and has to match it exactly; the recorder refuses any other as a protocol violation. A worker that loads slowly therefore holds the audio that arrives meanwhile rather than discarding it, and letting version 1 drop audio means changing the monitor's gap rule first.
+**`ready` means hello was accepted.** With `--model` the model opens before the first record is taken, so the load counts against the host's ready timeout, and the reader thread takes audio off the pipe meanwhile. The ready timeout is not the only bound on a load: once the backlog (10 s of audio) and the pipe are full, the feed's write stops and the stall timeout runs, so a load of more than about 20 s ends as `worker stalled`. A `gap` line only answers a gap record the recorder sent and has to match it exactly; the recorder refuses any other as a protocol violation. A worker that loads slowly therefore holds the audio that arrives meanwhile rather than discarding it, and letting version 1 drop audio means changing the monitor's gap rule first.
 
 **A gap is a boundary.** Lost audio is a record of its own, ranges are contiguous, and nothing is concatenated across the hole: the pending phrases are printed, then the `gap`, and a new run starts at its end.
 
@@ -113,9 +113,17 @@ GigaAM-v4 RNN-T in streaming mode, on the CPU through ONNX Runtime. The model is
 
 **No LTO while `ort` is at `=2.0.0-rc.15`.** pykeio/ort#681 reports that the release link fails under LTO on macOS. It was not reproduced here.
 
+**Every `rust-cache` step names `~/Library/Caches/ort.pyke.io`.** `download-binaries` keeps the runtime there, not in `target`, and a restored `target` without it fails the link with `could not find native static library onnxruntime`.
+
+**Resampling is `rubato`, with its delay removed,** so the first sample at 16 kHz belongs to the first sample received.
+
+**A unit is never empty and never overlaps the one before it on its lane.** While audio flows a unit ends at least 160 samples at 16 kHz before the frames received, so the cut at the frames received acts only in `flush`. A unit with no room left is a defect of the engine: it is counted in `unplaced`, named on stderr and left out, and `speech-parity` fails when the count is not 0.
+
+**A run shorter than 10 mel frames is not encoded.** Every run is padded to a whole packet, so each costs as much as one, and a worker that fell behind gets a gap before almost every block: encoding each of those 10-60 ms runs at 24 kHz would keep it behind for the rest of the meeting. With the run skipped, a gap and a 512-frame block cost 0.4 ms at 24 kHz on the real model.
+
 **A word waits for the next one.** `words.rs` releases what stands before the last piece that starts a word, and everything when a packet brings no token. Measured as a replay of the parity clip's tokens: a piece was held 0.64 s in the median and 1.28 s at the 95th percentile. That is not a bound: while each packet brings only continuation pieces the hold goes on. The one bound is on the word in progress, with or without a piece that starts it: once it is longer than 64 pieces everything held is released.
 
-**Only the host makes gaps.** The monitor refuses a `gap` line the host did not ask for, so a worker that falls behind never drops audio: the backlog blocks at 10 s of audio, the feed's write stops, the tee fills and the host writes the gap record.
+**Only the host makes gaps.** The monitor refuses a `gap` line the host did not ask for, so a worker that falls behind never drops audio: the backlog blocks at 10 s of audio, the feed's write stops, the tee fills and the host writes the gap record. The 10 s are the host's `Timeouts::end`: a longer backlog would drain after the end record in time only with an engine that much faster than real time, so the two change together. A gap record weighs 20 ms in the backlog (`GAP_COST`), so that a full backlog holds about 500 unanswered gaps at most, half of the host's `GAPS_MAX`.
 
 **A test never needs the model directory.** The real runtime is tested on `echo.onnx`, the loops on scripted scorers and acoustics. What only the real model can prove is `mise run speech-parity`, which is not part of `mise run check` and fails when the model is absent. Run it after any change to the engine. `mise run speech-parity -- --worker <path>` also runs that `mimi-speech` on the clip through the wire format, which is how a bundled and signed worker is checked.
 
@@ -137,7 +145,7 @@ The rule of the finalization work holds without exception: nothing beside the re
 
 **Three threads per session: feed, reader and control.** The feed writes the worker's stdin, the reader reads its stdout and writes the transcript, and the control thread owns the child and every deadline. A worker that stops reading fills the pipe, and a thread blocked in `write` sees no deadline, no end and no cancel. A blocked disk holds a thread the same way. So the thread that decides to kill does neither: it never writes to the worker, and between the spawn and the report of the reap it does not touch the disk. The registry frees a place on that report, so a transcript stuck on a dead disk does not take a worker's place. The kill closes both pipes, which ends a blocked write and a blocked read; the `abandoned` flag ends the feed's wait for a block, which a kill does not.
 
-**Progress is the pipe, not the phrases.** A real engine prints nothing during silence, so the stall deadline is a write that does not return. `END_TIMEOUT` also runs once the feed is over without an end record, or a worker that ignores its closed stdin would hang the supervisor.
+**Progress is the pipe, not the phrases.** A real engine prints nothing during silence, so the stall deadline is a write that does not return. `Timeouts::end` also runs once the feed is over without an end record, or a worker that ignores its closed stdin would hang the supervisor.
 
 **A record is entered in the ledger before it is written to the worker, one record at a time.** Entered after the write, a fast worker's answer reaches the reader first and is refused. Entered for several records at once, a worker could acknowledge audio it was never sent. The worker's output is not trusted: `Monitor` checks every line against the ledger before it reaches the transcript, the first violation ends the feed, and `GAPS_MAX` keeps a worker that reads and never answers from growing the ledger without bound.
 

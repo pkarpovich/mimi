@@ -352,11 +352,15 @@ fn audio_is_taken_off_the_pipe_while_the_model_loads() {
         .recv_timeout(DEADLINE)
         .expect("the worker does not read while it loads");
     // Opening a FIFO waits for the other end, which a dead worker never provides.
-    let release = thread::spawn(move || fs::write(manifest, "not a manifest"));
+    let (sender, released) = mpsc::channel();
+    thread::spawn(move || sender.send(fs::write(manifest, "not a manifest")));
     let status = worker.wait();
 
     assert_eq!(status.code(), Some(i32::from(EXIT_NO_MODEL)));
-    release.join().unwrap().unwrap();
+    released
+        .recv_timeout(DEADLINE)
+        .expect("the worker never opened the manifest")
+        .unwrap();
     assert_eq!(stdout.join().unwrap(), b"");
     assert!(!stderr.join().unwrap().is_empty());
     drop(stdin);

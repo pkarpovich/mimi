@@ -612,11 +612,7 @@ where
 fn zeros(shapes: &[Vec<i64>]) -> Result<Vec<DynValue>, EngineError> {
     let mut values = Vec::new();
     for shape in shapes {
-        let Some(count) = elements(shape) else {
-            return Err(EngineError::Failed(format!(
-                "a state cannot have the shape {shape:?}"
-            )));
-        };
+        let count = elements(shape).expect("check_states refused such a shape at open");
         values.push(tensor(shape.clone(), vec![0.0_f32; count])?);
     }
     Ok(values)

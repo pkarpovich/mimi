@@ -7,6 +7,8 @@ use crate::backlog::{Receiver, Sender, cost};
 use crate::engine::{Engine, EngineError, Unit};
 
 const READ_LEN: usize = 8192;
+/// GAP_COST keeps the gaps of a full backlog under half of what the host lets wait for an answer.
+const GAP_COST: u64 = 20;
 
 #[derive(Debug, Error)]
 pub enum WorkerError {
@@ -87,7 +89,7 @@ pub fn read(mut input: impl Read, sender: Sender<Input>) {
                 Record::Gap {
                     position: _,
                     frames: _,
-                } => {}
+                } => weight = GAP_COST,
                 Record::End { position: _ } => last = true,
             }
             if sender.push(Ok(record), weight).is_err() || last {
@@ -811,6 +813,20 @@ mod tests {
         assert_eq!(error.to_string(), "the engine failed: start");
         assert_eq!(error.exit_code(), 2);
         assert_eq!(lines(&output), []);
+    }
+
+    #[test]
+    fn the_reader_stops_at_the_gaps_the_backlog_holds() {
+        let mut input = hello();
+        for index in 0..6 {
+            input.extend(gap(index, 1));
+        }
+        let (sender, receiver) = backlog(100);
+        let reader = thread::spawn(move || read(io::Cursor::new(input), sender));
+
+        assert!(receiver.sender_waits_before_it_ends());
+        drop(receiver);
+        reader.join().expect("the reader");
     }
 
     #[test]

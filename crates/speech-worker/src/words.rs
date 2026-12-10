@@ -279,15 +279,20 @@ mod tests {
 
     #[test]
     fn the_releases_of_a_lane_concatenate_to_the_text_of_its_tokens() {
-        let spoken = tokens(&[PRI, VET, COMMA, MIR, ING, 0, MARK, PRI, VET], 0);
+        let mut ids = vec![PRI, VET, COMMA, MIR, ING, 0, MARK, PRI];
+        ids.resize(ids.len() + HELD_MAX + 1, ING);
+        ids.push(VET);
+        let spoken = tokens(&ids, 0);
         let vocabulary = vocabulary();
 
-        for size in 1..=spoken.len() {
+        for (size, silent_packets) in (1..=spoken.len()).flat_map(|size| [(size, 0), (size, 1)]) {
             let mut words = Words::new(Arc::clone(&vocabulary));
             let mut releases = Vec::new();
             for packet in spoken.chunks(size) {
                 releases.extend(words.push(packet));
-                releases.extend(words.push(&[]));
+                for _ in 0..silent_packets {
+                    releases.extend(words.push(&[]));
+                }
             }
             releases.extend(words.finish(&[]));
 
