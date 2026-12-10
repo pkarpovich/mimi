@@ -228,7 +228,7 @@ For every `<stem>.json.partial`, in name order:
 
 ### `src/finish.rs`: the deferred sink
 
-`Deferred<S: Sink + Send + 'static>` owns a sender and the thread; the thread owns the inner sink. `LocalFolder` becomes `Clone`, so the recovery thread works through a copy that shares the hook's sender. `Deferred::accept` sends the recording and its lease and returns `Ok(())`. The thread calls `inner.accept` for each and logs a failure the way the session loop does today. If the send fails because the thread has ended, `accept` logs an error, drops the recording and its lease, and returns: the audio is closed, the start record is released, and recovery completes the session at the next start. It never finishes on the caller's thread. `join(self)` drops the sender and joins the thread, so every queued ending is finalized before it returns. The queue is unbounded on purpose.
+`Deferred` owns a sender and the thread; `Deferred::spawn` takes any `Sink + Send + 'static` and moves it into the thread, so the type itself needs no parameter. `LocalFolder` becomes `Clone`, so the recovery thread works through a copy that shares the hook's sender. `Deferred::accept` sends the recording and its lease and returns `Ok(())`. The thread calls `inner.accept` for each and logs a failure the way the session loop does today. If the send fails because the thread has ended, `accept` logs an error, drops the recording and its lease, and returns: the audio is closed, the start record is released, and recovery completes the session at the next start. It never finishes on the caller's thread. `join(self)` drops the sender and joins the thread, so every queued ending is finalized before it returns. The queue is unbounded on purpose.
 
 `session::run` is not changed by this: it still takes `&impl Sink`.
 
@@ -325,13 +325,13 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 5: The deferred sink
 
-- [ ] add `src/finish.rs` with `Deferred`, declare it in `src/main.rs`
-- [ ] in `main` wrap `LocalFolder` in `Deferred` and pass it to `session::run`
-- [ ] in `src/session/mod.rs`, where the fakes live, write a test that a deferred sink whose inner sink is blocked does not keep the loop from starting the next session: the inner sink signals on a channel when `accept` is entered and then blocks on a channel the test holds; the test waits for the signal (an `InputTaken` sent earlier would resume the first session inside the grace period instead of starting a second one), sends the second `InputTaken`, waits until `FakeCapture`'s start count reaches 2, then releases the sink
-- [ ] write a test that endings are finalized in the order they were handed over
-- [ ] write a test that `join` returns only after every queued ending was accepted
-- [ ] write a test in `src/finish.rs` that builds a `Deferred` whose receiver is already dropped: `accept` returns without calling the inner sink, the start record and the audio stay on disk, and a second `File` on the start record gets `Taken` from `macos::try_lock`
-- [ ] run `mise run check` and the per-task gate - must pass before task 6
+- [x] add `src/finish.rs` with `Deferred`, declare it in `src/main.rs`
+- [x] in `main` wrap `LocalFolder` in `Deferred` and pass it to `session::run`
+- [x] in `src/session/mod.rs`, where the fakes live, write a test that a deferred sink whose inner sink is blocked does not keep the loop from starting the next session: the inner sink signals on a channel when `accept` is entered and then blocks on a channel the test holds; the test waits for the signal (an `InputTaken` sent earlier would resume the first session inside the grace period instead of starting a second one), sends the second `InputTaken`, waits until `FakeCapture`'s start count reaches 2, then releases the sink
+- [x] write a test that endings are finalized in the order they were handed over
+- [x] write a test that `join` returns only after every queued ending was accepted
+- [x] write a test in `src/finish.rs` that builds a `Deferred` whose receiver is already dropped: `accept` returns without calling the inner sink, the start record and the audio stay on disk, and a second `File` on the start record gets `Taken` from `macos::try_lock`
+- [x] run `mise run check` and the per-task gate - must pass before task 6
 
 ### Task 6: The exit order
 

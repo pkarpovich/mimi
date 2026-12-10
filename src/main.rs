@@ -7,6 +7,7 @@ mod activity;
 mod capture;
 mod config;
 mod executable;
+mod finish;
 mod hook;
 mod instance;
 mod macos;
@@ -30,6 +31,7 @@ use crate::activity::poller::{self, CoreAudio};
 use crate::capture::{CaptureConfig, Tap};
 use crate::config::Config;
 use crate::executable::Executable;
+use crate::finish::Deferred;
 use crate::hook::HookSettings;
 use crate::session::{Settings, Shutdown};
 use crate::sink::{CompletionHook, LocalFolder};
@@ -202,7 +204,7 @@ fn run() -> ExitCode {
         move || executable::watch(watched, EXECUTABLE_POLL, shutdown, unwatched)
     });
 
-    let (hook, sink, output_dir) = match on_complete {
+    let (hook, folder, output_dir) = match on_complete {
         None => (None, LocalFolder::new(None), output_dir),
         Some(command) => {
             let output_dir = match hook::claim_private(&output_dir, macos::user_id()) {
@@ -246,11 +248,13 @@ fn run() -> ExitCode {
     thread::spawn(move || poller::poll(&CoreAudio::live(), interval, stopped, events));
 
     let recovery = thread::spawn({
-        let sink = sink.clone();
+        let folder = folder.clone();
         let output_dir = output_dir.clone();
         let shutdown = shutdown.clone();
-        move || sink.recover(&output_dir, || shutdown.requested() || shutdown.retiring())
+        move || folder.recover(&output_dir, || shutdown.requested() || shutdown.retiring())
     });
+
+    let sink = Deferred::spawn(folder);
 
     session::run(
         Settings {
@@ -268,10 +272,10 @@ fn run() -> ExitCode {
         &shutdown,
     );
 
+    sink.join();
     if recovery.join().is_err() {
         error!("the recovery of interrupted sessions panicked");
     }
-    drop(sink);
     if let Some(hook) = hook {
         hook.join();
     }

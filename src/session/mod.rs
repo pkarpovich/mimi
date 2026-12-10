@@ -398,6 +398,7 @@ mod tests {
         ActivitySource, AudioProcess, DeviceSource, DeviceUid, InputState, OutputState,
     };
     use crate::capture::{CaptureError, Formats, Producer, TrackKind};
+    use crate::finish::Deferred;
     use crate::sink::SinkError;
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -546,6 +547,20 @@ mod tests {
                 .lock()
                 .expect("the accepted recordings")
                 .push(recording);
+            Ok(())
+        }
+    }
+
+    struct BlockedSink {
+        entered: mpsc::Sender<()>,
+        gate: mpsc::Receiver<()>,
+    }
+
+    impl Sink for BlockedSink {
+        fn accept(&self, _recording: Recording, _lease: Lease) -> Result<(), SinkError> {
+            let Self { entered, gate } = self;
+            let _ = entered.send(());
+            let _ = gate.recv();
             Ok(())
         }
     }
@@ -990,6 +1005,59 @@ mod tests {
         assert_eq!(accepted.len(), 1);
         assert_eq!(accepted[0].device_changes, 1);
         assert_eq!(accepted[0].failed_device_changes, 1);
+    }
+
+    #[test]
+    fn a_blocked_finalization_does_not_keep_the_next_session_from_starting() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::new(None);
+        let starts = capture.starts();
+        let (entered, entries) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let sink = Deferred::spawn(BlockedSink { entered, gate });
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the first take");
+        events
+            .send(ActivityEvent::InputReleased(process(InputState::Idle)))
+            .expect("send the release");
+
+        let (first_ended, started) = thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    settings(dir.path(), Duration::from_millis(10)),
+                    devices("BuiltInMicrophoneDevice"),
+                    &mut capture,
+                    &sink,
+                    incoming,
+                    &shutdown,
+                );
+            });
+
+            let first_ended = entries.recv_timeout(Duration::from_secs(5)).is_ok();
+            events
+                .send(ActivityEvent::InputTaken(process(InputState::Running)))
+                .expect("send the second take");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while starts.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let started = starts.load(Ordering::Relaxed);
+            drop(release);
+            shutdown.request();
+            drop(events);
+            (first_ended, started)
+        });
+        sink.join();
+
+        assert!(first_ended, "the first session reached the inner sink");
+        assert_eq!(
+            started, 2,
+            "the second session starts while the first is still being finalized"
+        );
     }
 
     #[test]
