@@ -274,8 +274,8 @@ The worker's place at run time, for the next plan and for nothing in this one: b
 
 ### Task 6: Update documentation
 
-- [ ] `CLAUDE.md`: add the two crates to the module layout; add a section on the speech wire format with the reasons from this plan (why a process of its own, why its own package and not a second binary, why two members, frames as the only clock, hello when the rate is known, `ready` is not "loaded", a gap as a boundary, end against end of input and why nothing is read after end, limits inside the decoders); state that the unsafe rule for the crates is `forbid`, that `default-members` is what makes the check cover them, and why the worker crate has one integration test
-- [ ] no `README.md` change: nothing is visible to a user until the recorder side exists
+- [x] `CLAUDE.md`: add the two crates to the module layout; add a section on the speech wire format with the reasons from this plan (why a process of its own, why its own package and not a second binary, why two members, frames as the only clock, hello when the rate is known, `ready` is not "loaded", a gap as a boundary, end against end of input and why nothing is read after end, limits inside the decoders); state that the unsafe rule for the crates is `forbid`, that `default-members` is what makes the check cover them, and why the worker crate has one integration test
+- [x] no `README.md` change: nothing is visible to a user until the recorder side exists
 
 ## Post-Completion
 

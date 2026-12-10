@@ -30,6 +30,13 @@ src/service.rs          launchd agent install/uninstall
 src/instance.rs         the advisory single-instance lock
 src/macos/mod.rs        raw Core Audio property helpers                              (unsafe)
 src/macos/audiofile.rs  AudioFile open/create/packet copy for the remux              (unsafe)
+
+crates/speech-protocol/src/lib.rs      record header, limits, lanes, millis
+crates/speech-protocol/src/hello.rs    the hello payload
+crates/speech-protocol/src/records.rs  incremental decoder of the recorder's records
+crates/speech-protocol/src/lines.rs    the worker's lines and their incremental decoder
+crates/speech-worker/src/main.rs       mimi-speech: the inert worker loop and its exit codes
+crates/speech-worker/tests/process.rs  the built worker run as a process
 ```
 
 ## Unsafe containment
@@ -41,6 +48,30 @@ src/macos/audiofile.rs  AudioFile open/create/packet copy for the remux         
 ```
 
 Consequences worth knowing before reaching for a fourth location: `libc::getuid` is wrapped as `macos::user_id()` so `src/service.rs` stays safe, and `src/capture/ring.rs` is a lock-free SPSC ring written in *safe* Rust over atomic indices with samples held as `AtomicU32` bit patterns, rather than the obvious unsafe implementation.
+
+The crates under `crates/` have no exception at all: each crate root, the integration test included, starts with `#![forbid(unsafe_code)]`, so the compiler is the check there and the grep stays on `src`.
+
+## The speech wire format
+
+Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and answering with lines on stdout. A crash, a hang or a memory leak in an engine then costs the transcript of one meeting and never the recording. So far the worker is inert - it recognizes nothing - and the recorder neither links the library nor starts the worker. `Mimi.app` does not ship it. The format is version 1 with no promise of stability, and it is defined by bytes and JSON rather than by Rust types, because the engine may turn out to be reachable only from another language.
+
+**The worker is its own package, not a second binary of `mimi`.** `build.rs` embeds the daemon's `Info.plist` into every executable of its package, so a `[[bin]]` there would carry the daemon's bundle identifier and microphone usage strings. Cargo dependencies also belong to a package, so the engine's runtime would enter the recorder's graph.
+
+**The library and the worker are two members, not one with both targets.** The recorder will depend on `speech-protocol`, and the day the engine becomes a dependency of the worker's package it must not become a dependency of the recorder.
+
+**`default-members` is what makes the check cover the crates.** With `members` alone, `cargo test` and `cargo clippy --all-targets` check the root package only, and a member with dead code and a test that does not compile passes both. `mise run check` and CI name no `--workspace`, so a new crate goes into both lists.
+
+**Frames are the only clock.** Both directions count frames of the PCM the recorder sends, from the first frame of the stream, in half-open ranges. Milliseconds on the wire would be a second clock and a rounding rule both sides had to share; `millis` is the one place the two units meet.
+
+**Hello is sent when the rate is known,** which is when the first block of audio exists, so a worker waits for it without a deadline of its own.
+
+**`ready` means hello was accepted, not that an engine is loaded.** Whatever a loading worker does with the audio that arrives meanwhile, audio it discards is reported with a `gap` line, never silently.
+
+**A gap is a boundary.** Lost audio is a record of its own, ranges are contiguous, and nothing is concatenated across the hole: the pending phrases are printed, then the `gap`, and a new run starts at its end.
+
+**Only an end record completes a session.** End of input alone cannot tell a finished meeting from a killed recorder, so the first is exit 0 with `bye` and the second is exit 3. Nothing after the end record is looked at: the outcome must not depend on how the pipe cut the bytes into reads, and `bye` must not wait for the recorder to close the pipe.
+
+**Limits live inside the decoders.** A length from the wire is checked before anything is allocated for it, and `Lines` refuses an over-long line as soon as the limit is passed rather than after a newline - a `read_line` followed by a length check has the line in memory by then. The library has no I/O: it takes byte slices and returns at most one record or line per call, and whoever owns a pipe feeds it.
 
 ## Each buffer is a track; channels live inside it
 
@@ -203,5 +234,7 @@ The unsafe Core Audio surface cannot be unit tested. The answer is not "no tests
 `hook::run` is driven the same way, with one addition: it takes its clock as an `impl Fn() -> Instant` and its work as a `Runner`, so a test advances a fake clock instead of sleeping a real backoff. What has no pure core is tested against the real thing - `ShellRunner` runs actual sub-second `/bin/sh` commands and proves the group kill through `pgrep`, and the `sink`, `recover` and `remux` tests encode their fixtures through `writer::spawn` because `remux::to_m4a` only succeeds on audio Core Audio can read. The seam between the sink that writes a sidecar and the hook that reads it is covered end to end rather than from both sides separately, so the two cannot drift.
 
 Crash states are built by hand in a temporary directory and handed to `recover`. No test sleeps to prove an order: a test that needs "A did not wait for B" blocks B on a channel the test holds.
+
+The speech library is tested on byte slices, with encodings asserted against golden bytes because a round trip cannot catch an encoder and a decoder that are wrong the same way. The worker's loop is tested over any reader and writer. `crates/speech-worker/tests/process.rs` is the one integration test: exit codes and a closed stdout cannot be reached through the loop, and Cargo gives the path of a built executable only to an integration test of its own package. It does no pipe I/O on the thread that enforces the deadline and kills and reaps the child on every path.
 
 Before calling anything done: `mise run check` (fmt, clippy `-D warnings`, tests) is green, the unsafe grep above passes, and every module file is declared with `mod <name>;` in its parent - an undeclared module is not compiled, and neither are its tests.
