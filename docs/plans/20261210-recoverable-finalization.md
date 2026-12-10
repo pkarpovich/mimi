@@ -301,26 +301,27 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 4: Recovery
 
-- [ ] in `src/sink.rs` (or `src/sink/recover.rs` if the file is split - declare the module) add the types for what was found on disk and for the action, and the pure `decide`
-- [ ] extract the sidecar validity test from `hook::job_for` and `hook::beside` so recovery and the hook share it, without changing what the hook accepts
-- [ ] add the origin field to `Recording` and `recovered` to the sidecar, serialized only when the origin is a recovery
-- [ ] add `LocalFolder::recover(&self, dir, stop)`: the walk, the open, `try_lock`, the identity check after the lock, `decide`, the execution of each action, the one warning for audio files without a start record
-- [ ] build the recovered `Recording` and run it through the commit function of task 3
-- [ ] make `LocalFolder` `Clone`; in `src/main.rs` start the recovery thread after the hook is spawned and before `session::run`, with the session's `output_dir`; join it after `session::run` returns (task 6 fixes the final order)
-- [ ] write one test of `decide` per row of the table in Technical Details
-- [ ] write tests for the hook eligibility of a recovered recording: every combination of hook then and hook now
-- [ ] write tests that an unparsable start record and an unknown combination both decide to leave everything
-- [ ] write a test per action that builds the state by hand, with a real ADTS fixture where a remux runs, and asserts the files and the sidecar afterwards
-- [ ] write a test that a recovered sidecar says `recovered` and `write_failed`, takes `ended_at` from the source's modification time, and is found by `hook::scan` when it is pending
-- [ ] write a test that a session whose first attempt promoted `<stem>.m4a` and then failed before the commit is completed by recovery with one audio file: the m4a when the remux succeeds again, and `<stem>.aac` alone when the source is replaced by one the remux refuses
-- [ ] write a test that a start record whose lease is held is skipped and nothing of its stem changes
-- [ ] write a test that an audio file without a start record is untouched
-- [ ] write a test that `stop` returning true ends the walk before the next start record
-- [ ] write a test that a missing directory is not an error
-- [ ] write a test that recovery run twice over the same directory changes nothing the second time
-- [ ] write a test that a committed session whose cleanup failed earlier is cleaned by recovery without rewriting the sidecar and without sending it to the hook again
-- [ ] verify the existing `hook` tests for `job_for` are still green
-- [ ] run `mise run check` and the per-task gate - must pass before task 5
+- [x] in `src/sink.rs` (or `src/sink/recover.rs` if the file is split - declare the module) add the types for what was found on disk and for the action, and the pure `decide`
+- [x] extract the sidecar validity test from `hook::job_for` and `hook::beside` so recovery and the hook share it, without changing what the hook accepts
+- [x] add the origin field to `Recording` and `recovered` to the sidecar, serialized only when the origin is a recovery
+- [x] add `LocalFolder::recover(&self, dir, stop)`: the walk, the open, `try_lock`, the identity check after the lock, `decide`, the execution of each action, the one warning for audio files without a start record
+- [x] build the recovered `Recording` and run it through the commit function of task 3
+- [x] make `LocalFolder` `Clone`; in `src/main.rs` start the recovery thread after the hook is spawned and before `session::run`, with the session's `output_dir`; join it after `session::run` returns (task 6 fixes the final order)
+- [x] write one test of `decide` per row of the table in Technical Details
+- [x] write tests for the hook eligibility of a recovered recording: every combination of hook then and hook now
+- [x] write tests that an unparsable start record and an unknown combination both decide to leave everything
+- [x] write a test per action that builds the state by hand, with a real ADTS fixture where a remux runs, and asserts the files and the sidecar afterwards
+- [x] write a test that a recovered sidecar says `recovered` and `write_failed`, takes `ended_at` from the source's modification time, and is found by `hook::scan` when it is pending
+- [x] write a test that a session whose first attempt promoted `<stem>.m4a` and then failed before the commit is completed by recovery with one audio file: the m4a when the remux succeeds again, and `<stem>.aac` alone when the source is replaced by one the remux refuses
+- [x] write a test that a start record whose lease is held is skipped and nothing of its stem changes
+- [x] write a test that an audio file without a start record is untouched
+- [x] write a test that `stop` returning true ends the walk before the next start record
+- [x] write a test that a missing directory is not an error
+- [x] write a test that recovery run twice over the same directory changes nothing the second time
+- [x] write a test that a committed session whose cleanup failed earlier is cleaned by recovery without rewriting the sidecar and without sending it to the hook again
+- [x] verify the existing `hook` tests for `job_for` are still green
+- [x] run `mise run check` and the per-task gate - must pass before task 5
+- [x] + `sink::reserve` moves to the next suffix when its start record has no name left once the lock is its own (`nlink` 0): recovery runs beside the first session and can take an empty record between its creation and its lock, which would leave that session unrecoverable
 
 ### Task 5: The deferred sink
 

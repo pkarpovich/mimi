@@ -19,7 +19,7 @@ use crate::capture::{
     self, Capture, CaptureError, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Rebuilds, Verdict,
 };
 use crate::config::BundlePrefix;
-use crate::sink::{self, CompletionHook, Lease, Recording, Sink, StartRecord};
+use crate::sink::{self, CompletionHook, Lease, Origin, Recording, Sink, StartRecord};
 use crate::writer::{self, CHANNELS, Finished, Writer, WriterSettings, Written};
 
 const IDLE_TICK: Duration = Duration::from_millis(200);
@@ -333,6 +333,7 @@ fn finish_session(
         failed_device_changes: failed,
         verdict,
         written,
+        origin: Origin::Session,
     };
     let Err(failure) = sink.accept(recording, lease) else {
         info!("session ended after {succeeded} rebuilds and {failed} exhausted ones");
@@ -710,7 +711,9 @@ mod tests {
             failed_device_changes,
             verdict,
             written,
+            origin,
         } = &accepted[0];
+        assert_eq!(*origin, Origin::Session);
         assert!(
             partial.starts_with(dir.path()),
             "{} is written where it will live",

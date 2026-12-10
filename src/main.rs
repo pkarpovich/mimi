@@ -23,7 +23,7 @@ use std::thread;
 use std::time::Duration;
 
 use argh::FromArgs;
-use tracing::{Level, info};
+use tracing::{Level, error, info};
 
 use crate::activity::Devices;
 use crate::activity::poller::{self, CoreAudio};
@@ -245,6 +245,13 @@ fn run() -> ExitCode {
     let (stop, stopped) = mpsc::channel();
     thread::spawn(move || poller::poll(&CoreAudio::live(), interval, stopped, events));
 
+    let recovery = thread::spawn({
+        let sink = sink.clone();
+        let output_dir = output_dir.clone();
+        let shutdown = shutdown.clone();
+        move || sink.recover(&output_dir, || shutdown.requested() || shutdown.retiring())
+    });
+
     session::run(
         Settings {
             output_dir,
@@ -261,6 +268,9 @@ fn run() -> ExitCode {
         &shutdown,
     );
 
+    if recovery.join().is_err() {
+        error!("the recovery of interrupted sessions panicked");
+    }
     drop(sink);
     if let Some(hook) = hook {
         hook.join();

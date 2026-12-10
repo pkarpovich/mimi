@@ -1,9 +1,11 @@
+mod recover;
+
 use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{SendError, Sender};
 
 use chrono::{DateTime, Local, SecondsFormat};
@@ -45,6 +47,14 @@ pub struct Recording {
     pub failed_device_changes: u32,
     pub verdict: Verdict,
     pub written: Written,
+    pub origin: Origin,
+}
+
+/// Origin is whether the session that recorded a file ended it, or a later start had to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Session,
+    Recovery,
 }
 
 #[derive(Debug, Error)]
@@ -106,6 +116,7 @@ impl Lease {
 }
 
 /// LocalFolder completes a recording where it was written, next to its own bytes.
+#[derive(Clone)]
 pub struct LocalFolder(Option<Sender<PathBuf>>);
 
 impl LocalFolder {
@@ -117,9 +128,25 @@ impl LocalFolder {
 
 impl Sink for LocalFolder {
     fn accept(&self, recording: Recording, lease: Lease) -> Result<(), SinkError> {
+        self.complete(&recording, lease, Step::Promote, CompletionHook::Configured)
+    }
+}
+
+impl LocalFolder {
+    fn complete(
+        &self,
+        recording: &Recording,
+        lease: Lease,
+        step: Step,
+        wanted: CompletionHook,
+    ) -> Result<(), SinkError> {
         let Self(hook) = self;
-        let on_complete = hook.as_ref().map(|_| OnComplete::Pending);
-        let completed = commit(&recording, &lease, on_complete)?;
+        let hook = match wanted {
+            CompletionHook::Configured => hook.as_ref(),
+            CompletionHook::Absent => None,
+        };
+        let on_complete = hook.map(|_| OnComplete::Pending);
+        let completed = commit(recording, step, &lease, on_complete)?;
         drop(lease);
 
         let Some(hook) = hook else {
@@ -136,6 +163,12 @@ impl Sink for LocalFolder {
 }
 
 #[derive(Debug, Clone, Copy)]
+enum Step {
+    Promote,
+    Publish,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Audio {
     M4a,
     Adts,
@@ -149,6 +182,7 @@ enum Cleanup {
 
 fn commit(
     recording: &Recording,
+    step: Step,
     lease: &Lease,
     on_complete: Option<OnComplete>,
 ) -> Result<PathBuf, SinkError> {
@@ -156,7 +190,10 @@ fn commit(
     let Some((dir, stem)) = claimed(partial) else {
         return Err(SinkError::NotPartial(partial.clone()));
     };
-    let audio = promote(dir, stem)?;
+    let audio = match step {
+        Step::Promote => promote(dir, stem)?,
+        Step::Publish => Audio::Adts,
+    };
     publish(recording, (dir, stem), audio, lease, on_complete)
 }
 
@@ -254,10 +291,39 @@ fn rename(from: &Path, to: &Path) -> Result<(), SinkError> {
 }
 
 fn is_regular_file(path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
+    let Ok(regular) = regular_file(path) else {
         return false;
     };
-    metadata.is_file()
+    regular
+}
+
+/// regular_file answers whether the name itself is a regular file, without following a link.
+pub fn regular_file(path: &Path) -> Result<bool, io::Error> {
+    Ok(fs::symlink_metadata(path)?.is_file())
+}
+
+/// beside is the path of `file` next to `sidecar`, when it names the recording that sidecar is for.
+pub fn beside(sidecar: &Path, file: &str) -> Option<PathBuf> {
+    let mut components = Path::new(file).components();
+    let (Some(Component::Normal(name)), None) = (components.next(), components.next()) else {
+        return None;
+    };
+    let named = Path::new(name);
+    if named.file_stem() != sidecar.file_stem() {
+        return None;
+    }
+    let extension = named.extension()?;
+    let mut audio = false;
+    for candidate in [M4A_EXTENSION, AUDIO_EXTENSION] {
+        if extension == candidate {
+            audio = true;
+            break;
+        }
+    }
+    if !audio {
+        return None;
+    }
+    Some(sidecar.with_file_name(name))
 }
 
 /// OnComplete is how far the completion hook has got with the recording beside it.
@@ -282,6 +348,8 @@ struct Sidecar {
     failed_device_changes: u32,
     silent: bool,
     write_failed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    recovered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     on_complete: Option<OnComplete>,
 }
@@ -299,7 +367,12 @@ fn sidecar(recording: &Recording, completed: &Path, on_complete: Option<OnComple
         failed_device_changes,
         verdict,
         written,
+        origin,
     } = recording;
+    let recovered = match origin {
+        Origin::Session => false,
+        Origin::Recovery => true,
+    };
     let silent = match verdict {
         Verdict::Silent => true,
         Verdict::AudioPresent => false,
@@ -329,6 +402,7 @@ fn sidecar(recording: &Recording, completed: &Path, on_complete: Option<OnComple
         failed_device_changes: *failed_device_changes,
         silent,
         write_failed,
+        recovered,
         on_complete,
     }
 }
@@ -362,7 +436,11 @@ pub fn reserve(
         let path = start_record_path(dir, &candidate);
         match open(&path) {
             Ok(file) => {
-                if let Some(partial) = claim_leased(dir, &candidate, &file, &path, &described)? {
+                // The name exists before the lock on it does, so a recovery can take the still
+                // empty record in between and unlink it, leaving this lease on a nameless file.
+                if file.metadata()?.nlink() > 0
+                    && let Some(partial) = claim_leased(dir, &candidate, &file, &path, &described)?
+                {
                     return Ok((
                         partial,
                         Lease::Held {
@@ -544,10 +622,10 @@ mod tests {
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
-    struct TempDir(PathBuf);
+    pub(super) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
             let path =
                 std::env::temp_dir().join(format!("mimi-sink-test-{}-{id}", std::process::id()));
@@ -555,12 +633,12 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             let Self(path) = self;
             path
         }
 
-        fn touch(&self, name: &str) {
+        pub(super) fn touch(&self, name: &str) {
             fs::write(self.path().join(name), b"x").expect("touch");
         }
     }
@@ -572,14 +650,14 @@ mod tests {
         }
     }
 
-    fn started_at() -> DateTime<Local> {
+    pub(super) fn started_at() -> DateTime<Local> {
         Local
             .with_ymd_and_hms(2026, 8, 30, 14, 32, 5)
             .single()
             .expect("a local timestamp")
     }
 
-    fn encode(path: &Path) {
+    pub(super) fn encode(path: &Path) {
         let formats = Formats::new();
         formats.publish(1, 48_000.0);
         let (producer, consumer) = ring(16, 2048);
@@ -606,7 +684,7 @@ mod tests {
         assert_eq!(error, None, "the test needs a real recording to remux");
     }
 
-    fn recording(partial: PathBuf) -> Recording {
+    pub(super) fn recording(partial: PathBuf) -> Recording {
         Recording {
             partial,
             started_at: started_at(),
@@ -619,10 +697,11 @@ mod tests {
             failed_device_changes: 0,
             verdict: Verdict::AudioPresent,
             written: Written::Whole,
+            origin: Origin::Session,
         }
     }
 
-    fn start_record() -> StartRecord {
+    pub(super) fn start_record() -> StartRecord {
         StartRecord {
             started_at: started_at().to_rfc3339_opts(SecondsFormat::Secs, false),
             bundle_id: BundleId::new("us.zoom.xos"),
@@ -633,7 +712,7 @@ mod tests {
         }
     }
 
-    fn claim(dir: &Path, stem: &str) -> (PathBuf, Lease) {
+    pub(super) fn claim(dir: &Path, stem: &str) -> (PathBuf, Lease) {
         reserve(dir, stem.to_owned(), &start_record(), open_leased).expect("reserve the stem")
     }
 
@@ -756,6 +835,25 @@ mod tests {
             b"x",
             "a start record somebody else made is left as it was"
         );
+    }
+
+    #[test]
+    fn a_start_record_removed_before_its_lock_moves_the_reservation_on() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+        let taken = start_record_path(dir.path(), &stem);
+
+        let (reserved, _lease) = reserve(dir.path(), stem.clone(), &start_record(), |path| {
+            let file = open_leased(path)?;
+            if path == taken {
+                fs::remove_file(path)?;
+            }
+            Ok(file)
+        })
+        .expect("reserve the next stem");
+
+        assert_eq!(reserved, partial_path(dir.path(), &format!("{stem}-2")));
+        assert!(!partial_path(dir.path(), &stem).exists());
     }
 
     #[test]
@@ -1137,7 +1235,7 @@ mod tests {
         }
     }
 
-    fn names(dir: &Path) -> Vec<String> {
+    pub(super) fn names(dir: &Path) -> Vec<String> {
         let mut names = Vec::new();
         for entry in fs::read_dir(dir).expect("the output directory") {
             let entry = entry.expect("an entry");
@@ -1147,7 +1245,7 @@ mod tests {
         names
     }
 
-    fn described(dir: &Path, stem: &str) -> serde_json::Value {
+    pub(super) fn described(dir: &Path, stem: &str) -> serde_json::Value {
         let described = fs::read(dir.join(format!("{stem}.json"))).expect("the sidecar");
         serde_json::from_slice(&described).expect("valid sidecar json")
     }

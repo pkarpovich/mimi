@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -14,10 +14,9 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 
 use crate::macos;
-use crate::remux::M4A_EXTENSION;
 use crate::session::Shutdown;
 use crate::sink::{
-    AUDIO_EXTENSION, OnComplete, RECORDINGS_DIR_MODE, SIDECAR_EXTENSION, write_private,
+    OnComplete, RECORDINGS_DIR_MODE, SIDECAR_EXTENSION, beside, regular_file, write_private,
 };
 
 const SHELL: &str = "/bin/sh";
@@ -301,8 +300,16 @@ pub fn job_for(sidecar: &Path) -> Option<Job> {
         );
         return None;
     };
-    let found = match fs::symlink_metadata(&recording) {
-        Ok(found) => found,
+    match regular_file(&recording) {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                "{} is pending but {} is not a recording mimi wrote",
+                sidecar.display(),
+                recording.display()
+            );
+            return None;
+        }
         Err(source) => {
             warn!(
                 "{} is pending but {} could not be looked at: {source}",
@@ -311,42 +318,11 @@ pub fn job_for(sidecar: &Path) -> Option<Job> {
             );
             return None;
         }
-    };
-    if !found.is_file() {
-        warn!(
-            "{} is pending but {} is not a recording mimi wrote",
-            sidecar.display(),
-            recording.display()
-        );
-        return None;
     }
     Some(Job {
         sidecar: sidecar.to_path_buf(),
         recording,
     })
-}
-
-fn beside(sidecar: &Path, file: &str) -> Option<PathBuf> {
-    let mut components = Path::new(file).components();
-    let (Some(Component::Normal(name)), None) = (components.next(), components.next()) else {
-        return None;
-    };
-    let named = Path::new(name);
-    if named.file_stem() != sidecar.file_stem() {
-        return None;
-    }
-    let extension = named.extension()?;
-    let mut audio = false;
-    for candidate in [M4A_EXTENSION, AUDIO_EXTENSION] {
-        if extension == candidate {
-            audio = true;
-            break;
-        }
-    }
-    if !audio {
-        return None;
-    }
-    Some(sidecar.with_file_name(name))
 }
 
 /// scan is every delivery the recordings in `dir` still owe the hook, oldest recording first.
@@ -711,7 +687,7 @@ mod tests {
     use super::*;
     use crate::activity::BundleId;
     use crate::capture::Verdict;
-    use crate::sink::{Lease, LocalFolder, Recording, Sink, file_stem};
+    use crate::sink::{Lease, LocalFolder, Origin, Recording, Sink, file_stem};
     use crate::writer::Written;
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -1391,6 +1367,7 @@ mod tests {
             failed_device_changes: 0,
             verdict: Verdict::AudioPresent,
             written: Written::Whole,
+            origin: Origin::Session,
         };
         LocalFolder::new(Some(sender))
             .accept(recording, Lease::Absent)
