@@ -1,5 +1,5 @@
 use std::fs;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -17,6 +17,7 @@ use crate::remux;
 use crate::writer::Written;
 
 const PARTIAL_EXTENSION: &str = "partial";
+const M4A_EXTENSION: &str = "m4a";
 
 /// AUDIO_EXTENSION is what a recording kept as the ADTS it was written as is named with.
 pub const AUDIO_EXTENSION: &str = "aac";
@@ -64,6 +65,42 @@ pub enum SinkError {
 /// Sink is what a finished recording is handed to; v1 has one, the local folder.
 pub trait Sink {
     fn accept(&self, recording: Recording) -> Result<(), SinkError>;
+}
+
+/// CompletionHook records whether a completion hook was configured when a session started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompletionHook {
+    Configured,
+    Absent,
+}
+
+/// StartRecord is what a session writes about itself before it records anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartRecord {
+    pub started_at: String,
+    pub bundle_id: BundleId,
+    pub label: String,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub hook: CompletionHook,
+}
+
+/// Lease is the hold a session keeps on its start record for as long as it lives.
+#[derive(Debug)]
+pub enum Lease {
+    Held { _record: File, path: PathBuf },
+    Absent,
+}
+
+impl Lease {
+    /// discard removes the start record while the lock on it is still held.
+    pub fn discard(self) {
+        match self {
+            Self::Held { _record: _, path } => remove(&path),
+            Self::Absent => {}
+        }
+    }
 }
 
 /// LocalFolder completes a recording where it was written, next to its own bytes.
@@ -227,36 +264,125 @@ pub fn file_stem(started_at: DateTime<Local>, label: &str) -> String {
     format!("{}-{label}", started_at.format("%Y-%m-%dT%H-%M-%S"))
 }
 
-/// reserve creates the in-progress file for the first stem in `dir` no other recording has taken.
-pub fn reserve(dir: &Path, stem: String) -> Result<PathBuf, io::Error> {
+/// open_leased creates a start record that is locked from the moment it exists.
+pub fn open_leased(path: &Path) -> Result<File, io::Error> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(RECORDING_MODE)
+        .custom_flags(libc::O_EXLOCK | libc::O_NOFOLLOW)
+        .open(path)
+}
+
+/// reserve claims the first stem in `dir` no other recording has taken, and leases it.
+pub fn reserve(
+    dir: &Path,
+    stem: String,
+    record: &StartRecord,
+    open: impl Fn(&Path) -> Result<File, io::Error>,
+) -> Result<(PathBuf, Lease), io::Error> {
+    let described = serde_json::to_vec_pretty(record)?;
     let mut candidate = stem.clone();
     let mut suffix: u32 = 2;
     loop {
-        // The name is claimed by creating the file, never by looking first: a second recorder
-        // walking the same stems in the same second must not be handed a name this one is about to
-        // write. The completed siblings are then checked *after* the claim exists, because a
-        // recorder that finished in the meantime renamed its own `.partial` away - looking before
-        // the claim leaves a window where this reservation lands on a finished recording and the
-        // rename at the end of the session overwrites it.
-        let path = partial_path(dir, &candidate);
-        let created = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(RECORDING_MODE)
-            .open(&path);
-        match created {
-            Ok(_) => {
-                if !finished(dir, &candidate) {
-                    return Ok(path);
+        let path = start_record_path(dir, &candidate);
+        match open(&path) {
+            Ok(file) => {
+                if let Some(partial) = claim_leased(dir, &candidate, &file, &path, &described)? {
+                    return Ok((
+                        partial,
+                        Lease::Held {
+                            _record: file,
+                            path,
+                        },
+                    ));
                 }
-                let _ = fs::remove_file(&path);
             }
             Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(failure) if lacks_flock(&failure) => {
+                if let Some(partial) = claim_audio(dir, &candidate)? {
+                    warn!(
+                        "{} has no file locks, so this session cannot be recovered after a crash",
+                        dir.display()
+                    );
+                    return Ok((partial, Lease::Absent));
+                }
+            }
             Err(failure) => return Err(failure),
         }
         candidate = format!("{stem}-{suffix}");
         suffix += 1;
     }
+}
+
+fn claim_leased(
+    dir: &Path,
+    stem: &str,
+    mut file: &File,
+    path: &Path,
+    described: &[u8],
+) -> Result<Option<PathBuf>, io::Error> {
+    let partial = match claim_audio(dir, stem) {
+        Ok(Some(partial)) => partial,
+        Ok(None) => {
+            remove(path);
+            return Ok(None);
+        }
+        Err(failure) => {
+            remove(path);
+            return Err(failure);
+        }
+    };
+    if let Err(failure) = file.write_all(described).and_then(|()| file.sync_all()) {
+        remove(&partial);
+        remove(path);
+        return Err(failure);
+    }
+    Ok(Some(partial))
+}
+
+fn claim_audio(dir: &Path, stem: &str) -> Result<Option<PathBuf>, io::Error> {
+    // The name is claimed by creating the file, never by looking first: a second recorder
+    // walking the same stems in the same second must not be handed a name this one is about to
+    // write. The completed siblings are then checked *after* the claim exists, because a
+    // recorder that finished in the meantime renamed its own `.partial` away - looking before
+    // the claim leaves a window where this reservation lands on a finished recording and the
+    // rename at the end of the session overwrites it.
+    let path = partial_path(dir, stem);
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(RECORDING_MODE)
+        .open(&path);
+    match created {
+        Ok(_) => {}
+        Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(failure) => return Err(failure),
+    }
+    if finished(dir, stem) {
+        remove(&path);
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
+fn lacks_flock(failure: &io::Error) -> bool {
+    let Some(code) = failure.raw_os_error() else {
+        return false;
+    };
+    code == libc::ENOTSUP || code == libc::EOPNOTSUPP
+}
+
+fn remove(path: &Path) {
+    if let Err(failure) = fs::remove_file(path)
+        && failure.kind() != io::ErrorKind::NotFound
+    {
+        warn!("{} could not be removed: {failure}", path.display());
+    }
+}
+
+fn start_record_path(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!("{stem}.{SIDECAR_EXTENSION}.{PARTIAL_EXTENSION}"))
 }
 
 fn partial_path(dir: &Path, stem: &str) -> PathBuf {
@@ -285,6 +411,7 @@ fn finished(dir: &Path, stem: &str) -> bool {
     let names = [
         format!("{stem}.{AUDIO_EXTENSION}"),
         format!("{stem}.{SIDECAR_EXTENSION}"),
+        format!("{stem}.{M4A_EXTENSION}"),
     ];
     let mut found = false;
     for name in names {
@@ -314,6 +441,7 @@ mod tests {
 
     use super::*;
     use crate::capture::{BlockRef, Formats, ring};
+    use crate::macos::{self, Lock};
     use crate::writer::{self, Finished, WriterSettings};
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -396,6 +524,26 @@ mod tests {
         }
     }
 
+    fn start_record() -> StartRecord {
+        StartRecord {
+            started_at: started_at().to_rfc3339_opts(SecondsFormat::Secs, false),
+            bundle_id: BundleId::new("us.zoom.xos"),
+            label: "zoom".to_owned(),
+            sample_rate: 24_000,
+            channels: 2,
+            hook: CompletionHook::Configured,
+        }
+    }
+
+    fn claim(dir: &Path, stem: &str) -> (PathBuf, Lease) {
+        reserve(dir, stem.to_owned(), &start_record(), open_leased).expect("reserve the stem")
+    }
+
+    fn unsupported(path: &Path) -> Result<File, io::Error> {
+        File::create_new(path)?;
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
+
     #[test]
     fn a_file_stem_carries_the_local_start_time_and_the_label() {
         assert_eq!(
@@ -408,7 +556,7 @@ mod tests {
     fn an_unused_stem_reserves_the_file_it_was_asked_for() {
         let dir = TempDir::new();
         let stem = file_stem(started_at(), "zoom");
-        let reserved = reserve(dir.path(), stem.clone()).expect("reserve the stem");
+        let (reserved, _lease) = claim(dir.path(), &stem);
         assert_eq!(reserved, partial_path(dir.path(), &stem));
         assert!(
             reserved.exists(),
@@ -422,13 +570,13 @@ mod tests {
         let stem = file_stem(started_at(), "zoom");
         dir.touch(&format!("{stem}.aac"));
         assert_eq!(
-            reserve(dir.path(), stem.clone()).expect("suffix past the audio file"),
+            claim(dir.path(), &stem).0,
             partial_path(dir.path(), &format!("{stem}-2"))
         );
 
         dir.touch(&format!("{stem}-3.json"));
         assert_eq!(
-            reserve(dir.path(), stem.clone()).expect("suffix past the sidecar"),
+            claim(dir.path(), &stem).0,
             partial_path(dir.path(), &format!("{stem}-4"))
         );
     }
@@ -440,7 +588,7 @@ mod tests {
         dir.touch(&format!("{stem}.aac"));
         dir.touch(&format!("{stem}.json"));
 
-        let reserved = reserve(dir.path(), stem.clone()).expect("reserve past the completed pair");
+        let (reserved, _lease) = claim(dir.path(), &stem);
 
         assert_eq!(reserved, partial_path(dir.path(), &format!("{stem}-2")));
         assert_eq!(
@@ -458,8 +606,8 @@ mod tests {
     fn a_reservation_is_not_handed_out_twice() {
         let dir = TempDir::new();
         let stem = file_stem(started_at(), "zoom");
-        let first = reserve(dir.path(), stem.clone()).expect("the first reservation");
-        let second = reserve(dir.path(), stem.clone()).expect("the second reservation");
+        let (first, _first_lease) = claim(dir.path(), &stem);
+        let (second, _second_lease) = claim(dir.path(), &stem);
         assert_eq!(first, partial_path(dir.path(), &stem));
         assert_eq!(
             second,
@@ -471,8 +619,7 @@ mod tests {
     #[test]
     fn a_reserved_recording_is_readable_only_by_its_owner() {
         let dir = TempDir::new();
-        let reserved =
-            reserve(dir.path(), file_stem(started_at(), "zoom")).expect("reserve the stem");
+        let (reserved, _lease) = claim(dir.path(), &file_stem(started_at(), "zoom"));
         let mode = fs::metadata(&reserved)
             .expect("the reserved file")
             .permissions()
@@ -482,6 +629,151 @@ mod tests {
             0,
             "a meeting must not be readable by group or other"
         );
+    }
+
+    #[test]
+    fn a_reserved_start_record_stays_locked_until_the_lease_is_dropped() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+        let (_partial, lease) = claim(dir.path(), &stem);
+        let other = File::open(start_record_path(dir.path(), &stem)).expect("open the record");
+
+        assert_eq!(macos::try_lock(&other), Lock::HeldByAnother);
+        drop(lease);
+        assert_eq!(macos::try_lock(&other), Lock::Taken);
+    }
+
+    #[test]
+    fn a_start_record_that_already_exists_moves_the_reservation_on() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+        dir.touch(&format!("{stem}.json.partial"));
+
+        let (reserved, _lease) = claim(dir.path(), &stem);
+
+        assert_eq!(reserved, partial_path(dir.path(), &format!("{stem}-2")));
+        assert!(!partial_path(dir.path(), &stem).exists());
+        assert_eq!(
+            fs::read(start_record_path(dir.path(), &stem)).expect("the other record"),
+            b"x",
+            "a start record somebody else made is left as it was"
+        );
+    }
+
+    #[test]
+    fn an_audio_file_that_already_exists_gives_the_own_start_record_back() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+        dir.touch(&format!("{stem}.aac.partial"));
+
+        let (reserved, _lease) = claim(dir.path(), &stem);
+
+        assert_eq!(reserved, partial_path(dir.path(), &format!("{stem}-2")));
+        assert!(!start_record_path(dir.path(), &stem).exists());
+        assert_eq!(
+            fs::read(partial_path(dir.path(), &stem)).expect("the other audio"),
+            b"x"
+        );
+    }
+
+    #[test]
+    fn a_completed_sibling_found_after_both_claims_removes_both() {
+        for extension in ["json", "aac", "m4a"] {
+            let dir = TempDir::new();
+            let stem = file_stem(started_at(), "zoom");
+            dir.touch(&format!("{stem}.{extension}"));
+
+            let (reserved, _lease) = claim(dir.path(), &stem);
+
+            assert_eq!(
+                reserved,
+                partial_path(dir.path(), &format!("{stem}-2")),
+                "{extension}"
+            );
+            assert!(!partial_path(dir.path(), &stem).exists(), "{extension}");
+            assert!(
+                !start_record_path(dir.path(), &stem).exists(),
+                "{extension}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_record_reads_back_as_it_was_given_and_is_private() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+        let (_partial, _lease) = claim(dir.path(), &stem);
+        let path = start_record_path(dir.path(), &stem);
+
+        let described = fs::read(&path).expect("read the record");
+        assert_eq!(
+            serde_json::from_slice::<StartRecord>(&described).expect("parse the record"),
+            start_record()
+        );
+        let described: serde_json::Value = serde_json::from_slice(&described).expect("valid json");
+        assert_eq!(described["hook"], "configured");
+        let mode = fs::metadata(&path)
+            .expect("the record")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_start_record_that_cannot_be_written_leaves_neither_file() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+
+        reserve(dir.path(), stem.clone(), &start_record(), |path| {
+            File::create_new(path)?;
+            File::open(path)
+        })
+        .expect_err("a record opened for reading takes no contents");
+
+        assert!(!partial_path(dir.path(), &stem).exists());
+        assert!(!start_record_path(dir.path(), &stem).exists());
+    }
+
+    #[test]
+    fn only_a_file_system_without_flock_falls_back() {
+        for (code, falls_back) in [
+            (libc::ENOTSUP, true),
+            (libc::EOPNOTSUPP, true),
+            (libc::EACCES, false),
+        ] {
+            assert_eq!(
+                lacks_flock(&io::Error::from_raw_os_error(code)),
+                falls_back,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_flock_reservations_stay_apart_and_nothing_is_unlinked() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+
+        let (first, first_lease) =
+            reserve(dir.path(), stem.clone(), &start_record(), unsupported).expect("the first");
+        let (second, second_lease) =
+            reserve(dir.path(), stem.clone(), &start_record(), unsupported).expect("the second");
+
+        assert_eq!(first, partial_path(dir.path(), &stem));
+        assert_eq!(second, partial_path(dir.path(), &format!("{stem}-2")));
+        for lease in [first_lease, second_lease] {
+            match lease {
+                Lease::Absent => {}
+                Lease::Held { _record: _, path } => panic!("{} is leased", path.display()),
+            }
+        }
+        for stem in [stem.clone(), format!("{stem}-2")] {
+            assert_eq!(
+                fs::read(start_record_path(dir.path(), &stem)).expect("left where it was"),
+                b"",
+                "what the failed open left is neither written nor unlinked"
+            );
+        }
     }
 
     #[test]

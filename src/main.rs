@@ -32,7 +32,7 @@ use crate::config::Config;
 use crate::executable::Executable;
 use crate::hook::HookSettings;
 use crate::session::{Settings, Shutdown};
-use crate::sink::LocalFolder;
+use crate::sink::{CompletionHook, LocalFolder};
 
 const AGGREGATE_NAME: &str = "mimi";
 const AGGREGATE_UID: &str = "dev.pkarpovich.mimi.aggregate";
@@ -230,6 +230,10 @@ fn run() -> ExitCode {
         }
     };
 
+    let completion_hook = match &hook {
+        Some(_) => CompletionHook::Configured,
+        None => CompletionHook::Absent,
+    };
     let interval = Duration::from_millis(poll_interval_ms.into());
     let devices = Devices {
         input: None,
@@ -248,6 +252,7 @@ fn run() -> ExitCode {
             sample_rate,
             bit_rate,
             grace: Duration::from_secs(stop_grace_seconds.into()),
+            completion_hook,
         },
         devices,
         &mut capture,

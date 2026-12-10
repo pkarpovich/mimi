@@ -268,19 +268,19 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 2: The start record and the lease
 
-- [ ] in `src/sink.rs` add the start record type (serde), the two-variant enum for its `hook` field, `Lease` (held with its open file, or absent), and the path helper for `<stem>.json.partial`
-- [ ] rewrite `reserve` in the four steps of Technical Details, with the opening of the start record as a parameter, the fallback for a file system without `flock`, and `m4a` in `finished`
-- [ ] carry the lease in `Session`; make `start_session` pass the start record's fields to `reserve` and remove both files when capture does not start; `main` tells the session whether a hook is configured (extend `Settings` with the same enum)
-- [ ] until task 3, `finish_session` removes the start record after `sink.accept` returns `Ok`, so no test directory keeps one
-- [ ] write a test that a second `File` on a reserved start record gets `HeldByAnother` from `macos::try_lock`, and `Taken` after the lease is dropped
-- [ ] write a test that a start record that already exists moves the reservation to the next suffix
-- [ ] write a test that an audio file that already exists removes the own start record and moves to the next suffix
-- [ ] write a test that a completed sibling (`.json`, `.aac`, `.m4a`) found after both claims removes both files and moves on
-- [ ] write a test that the start record on disk parses back to the fields it was given, and that its mode is 0600
-- [ ] write a test that a capture that fails to start leaves neither file
-- [ ] write a test for the mapping of the open error to the fallback as a pure function (`ENOTSUP`, `EOPNOTSUPP`, another code)
-- [ ] write a test that two reservations of the same stem, with the opening injected to answer "unsupported", get two different audio files, write no start record and unlink nothing
-- [ ] run `mise run check` and the per-task gate - must pass before task 3
+- [x] in `src/sink.rs` add the start record type (serde), the two-variant enum for its `hook` field, `Lease` (held with its open file, or absent), and the path helper for `<stem>.json.partial`
+- [x] rewrite `reserve` in the four steps of Technical Details, with the opening of the start record as a parameter, the fallback for a file system without `flock`, and `m4a` in `finished`
+- [x] carry the lease in `Session`; make `start_session` pass the start record's fields to `reserve` and remove both files when capture does not start; `main` tells the session whether a hook is configured (extend `Settings` with the same enum)
+- [x] until task 3, `finish_session` removes the start record after `sink.accept` returns `Ok`, so no test directory keeps one
+- [x] write a test that a second `File` on a reserved start record gets `HeldByAnother` from `macos::try_lock`, and `Taken` after the lease is dropped
+- [x] write a test that a start record that already exists moves the reservation to the next suffix
+- [x] write a test that an audio file that already exists removes the own start record and moves to the next suffix
+- [x] write a test that a completed sibling (`.json`, `.aac`, `.m4a`) found after both claims removes both files and moves on
+- [x] write a test that the start record on disk parses back to the fields it was given, and that its mode is 0600
+- [x] write a test that a capture that fails to start leaves neither file
+- [x] write a test for the mapping of the open error to the fallback as a pure function (`ENOTSUP`, `EOPNOTSUPP`, another code)
+- [x] write a test that two reservations of the same stem, with the opening injected to answer "unsupported", get two different audio files, write no start record and unlink nothing
+- [x] run `mise run check` and the per-task gate - must pass before task 3
 
 ### Task 3: The lease in `Sink::accept` and the commit order
 

@@ -6,11 +6,12 @@ use objc2_core_audio::{
     kAudioProcessPropertyBundleID, kAudioProcessPropertyIsRunningInput,
     kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::macos;
 
 /// BundleId is the bundle identifier a Core Audio process object reports.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleId(String);
 
 impl BundleId {

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, SecondsFormat};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
 use tracing::{error, info, warn};
@@ -19,7 +19,7 @@ use crate::capture::{
     self, Capture, CaptureError, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Rebuilds, Verdict,
 };
 use crate::config::BundlePrefix;
-use crate::sink::{self, Recording, Sink};
+use crate::sink::{self, CompletionHook, Lease, Recording, Sink, StartRecord};
 use crate::writer::{self, CHANNELS, Finished, Writer, WriterSettings, Written};
 
 const IDLE_TICK: Duration = Duration::from_millis(200);
@@ -37,6 +37,7 @@ pub struct Settings {
     pub sample_rate: u32,
     pub bit_rate: u32,
     pub grace: Duration,
+    pub completion_hook: CompletionHook,
 }
 
 /// Shutdown is what the signal handlers and the executable watch raise; the run loop reads it
@@ -101,6 +102,7 @@ impl Shutdown {
 
 struct Session {
     partial: PathBuf,
+    lease: Lease,
     started_at: DateTime<Local>,
     bundle_id: BundleId,
     label: String,
@@ -111,6 +113,7 @@ struct Output {
     dir: PathBuf,
     sample_rate: u32,
     bit_rate: u32,
+    completion_hook: CompletionHook,
 }
 
 enum Recovery {
@@ -134,11 +137,13 @@ pub fn run(
         sample_rate,
         bit_rate,
         grace,
+        completion_hook,
     } = settings;
     let output = Output {
         dir: output_dir,
         sample_rate,
         bit_rate,
+        completion_hook,
     };
     let mut decider = Decider::new(prefixes, grace);
     let mut devices = devices;
@@ -211,6 +216,7 @@ fn start_session(
         dir,
         sample_rate,
         bit_rate,
+        completion_hook,
     } = output;
     let created = fs::DirBuilder::new()
         .recursive(true)
@@ -222,8 +228,17 @@ fn start_session(
     }
 
     let started_at = Local::now();
-    let partial = match sink::reserve(dir, sink::file_stem(started_at, &label)) {
-        Ok(partial) => partial,
+    let record = StartRecord {
+        started_at: started_at.to_rfc3339_opts(SecondsFormat::Secs, false),
+        bundle_id: bundle_id.clone(),
+        label: label.clone(),
+        sample_rate: *sample_rate,
+        channels: CHANNELS,
+        hook: *completion_hook,
+    };
+    let stem = sink::file_stem(started_at, &label);
+    let (partial, lease) = match sink::reserve(dir, stem, &record, sink::open_leased) {
+        Ok(reserved) => reserved,
         Err(failure) => {
             error!(
                 "no recording file could be created in {}: {failure}",
@@ -237,6 +252,7 @@ fn start_session(
     if let Err(failure) = capture.start(devices, producer) {
         error!("capture did not start: {failure}");
         let _ = fs::remove_file(&partial);
+        lease.discard();
         return None;
     }
     let writer = writer::spawn(
@@ -257,6 +273,7 @@ fn start_session(
     );
     Some(Session {
         partial,
+        lease,
         started_at,
         bundle_id,
         label,
@@ -275,6 +292,7 @@ fn finish_session(
     };
     let Session {
         partial,
+        lease,
         started_at,
         bundle_id,
         label,
@@ -284,6 +302,7 @@ fn finish_session(
         dir: _,
         sample_rate,
         bit_rate: _,
+        completion_hook: _,
     } = output;
 
     capture.stop();
@@ -316,6 +335,7 @@ fn finish_session(
         written,
     };
     let Err(failure) = sink.accept(recording) else {
+        lease.discard();
         info!("session ended after {succeeded} rebuilds and {failed} exhausted ones");
         return;
     };
@@ -595,6 +615,7 @@ mod tests {
             sample_rate: 24_000,
             bit_rate: 96_000,
             grace,
+            completion_hook: CompletionHook::Absent,
         }
     }
 
@@ -864,9 +885,12 @@ mod tests {
 
         assert_eq!(capture.starts.load(Ordering::Relaxed), 1);
         assert_eq!(sink.accepted().len(), 0, "nothing was recorded");
-        assert!(
-            !recording_in_progress(&dir.path()),
-            "a capture that never started leaves no file behind"
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .expect("the output directory")
+                .count(),
+            0,
+            "a capture that never started leaves neither the audio nor its start record"
         );
     }
 
