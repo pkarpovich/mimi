@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::path::Path;
 
 use objc2_audio_toolbox::{
@@ -59,7 +60,7 @@ pub struct Packets {
     pub count: u32,
 }
 
-/// File is an open audio file, closed when it is dropped.
+/// File is an open audio file, closed when it is dropped unless it was closed already.
 #[derive(Debug)]
 pub struct File {
     id: AudioFileID,
@@ -104,6 +105,16 @@ impl File {
             return Err(status);
         }
         Ok(Self { id })
+    }
+
+    /// close closes the file and reports whether everything written to it reached it.
+    pub fn close(self) -> Result<(), i32> {
+        let file = ManuallyDrop::new(self);
+        let status = unsafe { AudioFileClose(file.id) };
+        if status != 0 {
+            return Err(status);
+        }
+        Ok(())
     }
 
     pub fn format(&self) -> Result<AudioStreamBasicDescription, i32> {

@@ -43,12 +43,15 @@ Everything goes into `output_dir` (default `~/Recordings/mimi`). For a session t
 
 | file | when |
 |---|---|
-| `2026-08-30T14-32-05-thebrowser.aac.partial` | while recording |
-| `2026-08-30T14-32-05-thebrowser.aac` | renamed in place at completion |
-| `2026-08-30T14-32-05-thebrowser.m4a` | remuxed from it at completion; the `.aac` is removed once it exists, and kept instead when the remux fails |
-| `2026-08-30T14-32-05-thebrowser.json` | written at completion |
+| `2026-08-30T14-32-05-thebrowser.json.partial` | the start record: written when the session starts, removed once the recording is complete |
+| `2026-08-30T14-32-05-thebrowser.aac.partial` | the audio while recording; it stays until the sidecar is written |
+| `2026-08-30T14-32-05-thebrowser.m4a.partial` | the remux in progress |
+| `2026-08-30T14-32-05-thebrowser.m4a` | the completed recording |
+| `2026-08-30T14-32-05-thebrowser.aac` | only when the remux fails: the ADTS file is kept as the recording instead of the `.m4a` |
+| `2026-08-30T14-32-05-thebrowser.json.staged` | the sidecar before it gets its name |
+| `2026-08-30T14-32-05-thebrowser.json` | the sidecar; its appearance is what makes the recording complete |
 
-The label comes from the allow-list prefix that matched: lowercased, trailing dot removed, reduced to its last dotted component. `company.thebrowser.` becomes `thebrowser`, `us.zoom.` becomes `zoom`, `com.google.Chrome` becomes `chrome`. A name that is already taken gets a numeric suffix rather than overwriting anything: the in-progress file is created at the moment the name is chosen, so a second recorder walking the same names in the same second is handed the next suffix rather than the file this one is about to write.
+The label comes from the allow-list prefix that matched: lowercased, trailing dot removed, reduced to its last dotted component. `company.thebrowser.` becomes `thebrowser`, `us.zoom.` becomes `zoom`, `com.google.Chrome` becomes `chrome`. A name that is already taken gets a numeric suffix rather than overwriting anything: the start record and the in-progress file are created at the moment the name is chosen, so a second recorder walking the same names in the same second is handed the next suffix rather than the file this one is about to write.
 
 `output_dir` is created `0700` when it does not exist, and recordings and sidecars are created `0600` - a meeting stays readable by the user who recorded it and nobody else. A directory that already exists keeps the mode it was given.
 
@@ -75,6 +78,24 @@ The sidecar:
 `file` names the audio the sidecar describes, `label` is the allow-list label the name was built from, and `on_complete` is the completion hook's delivery state - present only when a hook was configured while the recording completed.
 
 `device_changes` counts the rebuilds that succeeded, `failed_device_changes` the ones that exhausted their retries - a recording whose capture never came back says so, once per outage rather than once per retry. `silent` is the verdict of the silence check, and it means the recording holds no audio at all: every sample of every capture it was built from was an exact zero. The check watches each capture whole rather than only its opening, because devices routinely take seconds to start delivering - a meeting joined a moment after the microphone was grabbed opens on zeros and is a perfectly good recording - and one capture that heard audio is what the session reports, whatever a rebuild before or after it found. Three seconds is the minimum a capture has to have been seen before all-zero counts as silence; below that the verdict is undecided and `silent` is false. The check exists because a capture that turns into digital silence is otherwise invisible: callbacks keep firing, counters stay healthy, and the file is empty. `write_failed` says the writer gave up before the session ended - the file holds everything up to that point and nothing after it.
+
+Two fields appear only when they have something to say. `dropped_blocks` counts the blocks of audio lost because the writer fell behind the capture; a session that lost none has no such field. `recovered` is `true` on a recording that a later start completed for a daemon that died.
+
+## Recovery
+
+A daemon that dies in the middle of a session, or in the middle of completing one, leaves a start record behind. At the next start mimi finds every start record no running recorder holds and completes its session from what is on disk: the audio is remuxed, the sidecar is written, and what is left over is removed. A session that recorded nothing is only cleaned up. A combination of files mimi does not produce is left as it is and named in the log.
+
+Recovery cannot restore what only the dead process knew:
+
+- `ended_at` is the last time the audio file was modified, not the exact end of the meeting.
+- `device_changes` and `failed_device_changes` are 0, `silent` is false and `dropped_blocks` is absent, whatever really happened.
+- `write_failed` is `true`, because nobody saw the file close.
+
+A recovered recording is handed to the completion hook only when a hook was configured both when the session started and when it is recovered.
+
+An `*.aac.partial` without a start record is left alone, and the log names it at every start: nothing proves that no recorder is writing it. Such a file comes from an older version, from a volume without file locks, or from a crash in the instant the name was being claimed. Removing it is your decision. On a volume without file locks (some network shares) sessions are recorded as usual, but they cannot be recovered after a crash, and the log says so. The first session after a daemon start leaves an empty `.json.partial` behind. mimi never removes it: removing it is your decision.
+
+A stopping daemon completes the sessions that have already ended, and the one interrupted session recovery is working on, before it exits. Recovery starts no further session after the stop. Whatever a kill cuts short is completed at the next start.
 
 ## Configuration
 
@@ -117,7 +138,7 @@ The contract:
 - **`output_dir` has to be yours alone.** With a hook configured, mimi creates it at 0700 at startup rather than at the first meeting, and then checks it: if it was already there and is owned by another user, is writable by group or other, or hands write access to anybody through an extended ACL, `on_complete` is refused at startup and mimi exits non-zero. Every directory on the way to it is checked too, and has to be owned by you or by root and closed to everyone else - a directory somebody else can rename away is one they can put their own in place of, which needs no write access to the directory mimi judged. A shared parent that is sticky (`/tmp`, `/Users/Shared`) passes: sticky is what stops anybody but the owner from renaming what is inside it. The directory it accepts is the one it then records into and delivers from, symlinks resolved once at startup, so a link on the way to it cannot be repointed after the check. The hook hands over whatever pending sidecars name, and in a directory somebody else can write that is no longer only what mimi recorded.
 - **A stopping daemon does not wait for the command.** Ctrl-C, `launchctl` stop or an upgrade kills the in-flight run's process group the same way the timeout does, and nothing is flushed on the way out: the recording stays `pending` and the next start hands it over again.
 
-Delivery state lives in the sidecar and nowhere else. A recording that completes under a configured hook carries `"on_complete": {"state": "pending"}` from the moment its sidecar is written, and `{"state": "done", "at": "2026-08-30T15:04:19+02:00"}` after the run that exited 0. At every start mimi scans `output_dir` for sidecars still `pending` and queues them oldest first, so a recording survives a hook that never succeeded, a daemon that was stopped, and a reboot.
+Delivery state lives in the sidecar and nowhere else. A recording that recovery completes is handed over only when a hook was configured both when its session started and when it was recovered, otherwise its sidecar carries no `on_complete` field (see Recovery). A recording that completes under a configured hook carries `"on_complete": {"state": "pending"}` from the moment its sidecar is written, and `{"state": "done", "at": "2026-08-30T15:04:19+02:00"}` after the run that exited 0. At every start mimi scans `output_dir` for sidecars still `pending` and queues them oldest first, so a recording survives a hook that never succeeded, a daemon that was stopped, and a reboot.
 
 Two consequences worth knowing:
 
@@ -177,7 +198,7 @@ Grant whatever macOS prompts for on the first recorded session. If no prompt app
 
 ## Logs
 
-Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
+Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks, one line of ring buffer statistics per session, one event for each interrupted session recovery completes or leaves alone, one warning at start that names the `*.aac.partial` files without a start record - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
 
 ## Development
 

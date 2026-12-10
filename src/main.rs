@@ -7,6 +7,7 @@ mod activity;
 mod capture;
 mod config;
 mod executable;
+mod finish;
 mod hook;
 mod instance;
 mod macos;
@@ -23,16 +24,17 @@ use std::thread;
 use std::time::Duration;
 
 use argh::FromArgs;
-use tracing::{Level, info};
+use tracing::{Level, error, info};
 
 use crate::activity::Devices;
 use crate::activity::poller::{self, CoreAudio};
 use crate::capture::{CaptureConfig, Tap};
 use crate::config::Config;
 use crate::executable::Executable;
+use crate::finish::Deferred;
 use crate::hook::HookSettings;
 use crate::session::{Settings, Shutdown};
-use crate::sink::LocalFolder;
+use crate::sink::{CompletionHook, LocalFolder};
 
 const AGGREGATE_NAME: &str = "mimi";
 const AGGREGATE_UID: &str = "dev.pkarpovich.mimi.aggregate";
@@ -202,7 +204,7 @@ fn run() -> ExitCode {
         move || executable::watch(watched, EXECUTABLE_POLL, shutdown, unwatched)
     });
 
-    let (hook, sink, output_dir) = match on_complete {
+    let (hook, folder, output_dir) = match on_complete {
         None => (None, LocalFolder::new(None), output_dir),
         Some(command) => {
             let output_dir = match hook::claim_private(&output_dir, macos::user_id()) {
@@ -230,6 +232,10 @@ fn run() -> ExitCode {
         }
     };
 
+    let completion_hook = match &hook {
+        Some(_) => CompletionHook::Configured,
+        None => CompletionHook::Absent,
+    };
     let interval = Duration::from_millis(poll_interval_ms.into());
     let devices = Devices {
         input: None,
@@ -241,28 +247,57 @@ fn run() -> ExitCode {
     let (stop, stopped) = mpsc::channel();
     thread::spawn(move || poller::poll(&CoreAudio::live(), interval, stopped, events));
 
-    session::run(
-        Settings {
-            output_dir,
-            prefixes: meeting_bundle_prefixes,
-            sample_rate,
-            bit_rate,
-            grace: Duration::from_secs(stop_grace_seconds.into()),
-        },
-        devices,
-        &mut capture,
-        &sink,
-        incoming,
-        &shutdown,
-    );
+    let recovery = thread::spawn({
+        let folder = folder.clone();
+        let output_dir = output_dir.clone();
+        let shutdown = shutdown.clone();
+        move || folder.recover(&output_dir, || shutdown.requested() || shutdown.retiring())
+    });
 
-    drop(sink);
-    if let Some(hook) = hook {
-        hook.join();
-    }
+    let sink = Deferred::spawn(folder);
+    let settings = Settings {
+        output_dir,
+        prefixes: meeting_bundle_prefixes,
+        sample_rate,
+        bit_rate,
+        grace: Duration::from_secs(stop_grace_seconds.into()),
+        completion_hook,
+    };
+
+    run_until_exit(
+        sink,
+        &shutdown,
+        |sink| session::run(settings, devices, &mut capture, sink, incoming, &shutdown),
+        Deferred::join,
+        || {
+            if recovery.join().is_err() {
+                error!("the recovery of interrupted sessions panicked");
+            }
+        },
+        || {
+            if let Some(hook) = hook {
+                hook.join();
+            }
+        },
+    );
     drop(unwatch);
     drop(stop);
     ExitCode::SUCCESS
+}
+
+fn run_until_exit<S>(
+    sink: S,
+    shutdown: &Shutdown,
+    run: impl FnOnce(&S),
+    join_sink: impl FnOnce(S),
+    join_recovery: impl FnOnce(),
+    join_hook: impl FnOnce(),
+) {
+    run(&sink);
+    shutdown.request();
+    join_sink(sink);
+    join_recovery();
+    join_hook();
 }
 
 fn install() -> ExitCode {
@@ -304,6 +339,8 @@ fn uninstall() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     #[test]
@@ -311,5 +348,31 @@ mod tests {
         let printed = version();
         assert!(printed.starts_with("mimi "));
         assert!(printed.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn the_exit_raises_the_shutdown_before_it_joins_anything() {
+        let shutdown = Shutdown::new();
+        let log = RefCell::new(Vec::new());
+        let note = |step: &'static str| log.borrow_mut().push((step, shutdown.requested()));
+
+        run_until_exit(
+            "sink",
+            &shutdown,
+            |_| note("run"),
+            note,
+            || note("recovery"),
+            || note("hook"),
+        );
+
+        assert_eq!(
+            *log.borrow(),
+            [
+                ("run", false),
+                ("sink", true),
+                ("recovery", true),
+                ("hook", true),
+            ]
+        );
     }
 }
