@@ -236,17 +236,17 @@ mod tests {
         bytes
     }
 
-    fn hello_of(protocol: u32) -> Vec<u8> {
+    fn hello_of(protocol: u32, lanes: u8) -> Vec<u8> {
         let hello = Hello {
             protocol,
             rate: Rate::new(RATE).unwrap(),
-            lanes: Lanes::new(2).unwrap(),
+            lanes: Lanes::new(lanes).unwrap(),
         };
         record(Kind::Hello, 0, 0, &hello.payload())
     }
 
     fn hello() -> Vec<u8> {
-        hello_of(PROTOCOL)
+        hello_of(PROTOCOL, 2)
     }
 
     fn pcm(position: u64, frames: u32) -> Vec<u8> {
@@ -351,6 +351,70 @@ mod tests {
     }
 
     #[test]
+    fn one_record_that_crosses_two_seconds_gives_both() {
+        let (outcome, found) = work(&after_hello(&[pcm(0, 60_000), end(60_000)]));
+        outcome.unwrap();
+        assert_eq!(
+            found,
+            [
+                ready(),
+                phrase(0, 0, 0, 24_000),
+                phrase(1, 1, 0, 24_000),
+                phrase(0, 2, 24_000, 48_000),
+                phrase(1, 3, 24_000, 48_000),
+                phrase(0, 4, 48_000, 60_000),
+                phrase(1, 5, 48_000, 60_000),
+                Line::Bye { position: 60_000 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_run_of_whole_seconds_leaves_no_empty_phrase() {
+        let input = after_hello(&[
+            pcm(0, 24_000),
+            gap(24_000, 500),
+            pcm(24_500, 24_000),
+            end(48_500),
+        ]);
+        let (outcome, found) = work(&input);
+        outcome.unwrap();
+        assert_eq!(
+            found,
+            [
+                ready(),
+                phrase(0, 0, 0, 24_000),
+                phrase(1, 1, 0, 24_000),
+                Line::Gap {
+                    start: 24_000,
+                    end: 24_500
+                },
+                phrase(0, 2, 24_500, 48_500),
+                phrase(1, 3, 24_500, 48_500),
+                Line::Bye { position: 48_500 },
+            ]
+        );
+    }
+
+    #[test]
+    fn every_lane_hello_announced_gets_a_phrase() {
+        for lanes in [1, 3] {
+            let mut input = hello_of(PROTOCOL, lanes);
+            let samples = vec![0; 10 * usize::from(lanes) * 4];
+            input.extend(record(Kind::Pcm, 10, 0, &samples));
+            input.extend(end(10));
+            let (outcome, found) = work(&input);
+            outcome.unwrap();
+            let mut expected = vec![ready()];
+            for lane in 0..lanes {
+                expected.push(phrase(lane, u64::from(lane), 0, 10));
+            }
+            expected.push(Line::Bye { position: 10 });
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[test]
     fn a_gap_ends_the_run_and_starts_another() {
         let input = after_hello(&[
             pcm(0, 30_000),
@@ -409,12 +473,14 @@ mod tests {
 
     #[test]
     fn an_unknown_protocol_is_refused_before_ready() {
-        let input = hello_of(PROTOCOL + 1);
-        let (_, found) = work(&input);
-        assert_eq!(found, []);
-        match refused(&input) {
-            WorkerError::Protocol(protocol) => assert_eq!(protocol, PROTOCOL + 1),
-            other => panic!("unexpected error {other}"),
+        for unknown in [0, PROTOCOL + 1] {
+            let input = hello_of(unknown, 2);
+            let (_, found) = work(&input);
+            assert_eq!(found, []);
+            match refused(&input) {
+                WorkerError::Protocol(protocol) => assert_eq!(protocol, unknown),
+                other => panic!("unexpected error {other}"),
+            }
         }
     }
 
@@ -476,6 +542,47 @@ mod tests {
             WorkerError::Input(cause) => assert_eq!(cause.kind(), ErrorKind::ConnectionReset),
             other => panic!("unexpected error {other}"),
         }
+    }
+
+    struct Interrupting<'a>(Option<ErrorKind>, &'a [u8]);
+
+    impl Read for Interrupting<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let Self(interruption, bytes) = self;
+            if let Some(kind) = interruption.take() {
+                return Err(kind.into());
+            }
+            bytes.read(buffer)
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_tried_again() {
+        let input = session();
+        let mut whole = Vec::new();
+        let mut interrupted = Vec::new();
+        run(io::Cursor::new(&input), &mut whole).unwrap();
+        run(
+            Interrupting(Some(ErrorKind::Interrupted), &input),
+            &mut interrupted,
+        )
+        .unwrap();
+        assert_eq!(whole, interrupted);
+    }
+
+    struct StillOpen<'a>(&'a [u8]);
+
+    impl Read for StillOpen<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let Self(bytes) = self;
+            assert!(!bytes.is_empty(), "a read after the end record");
+            bytes.read(buffer)
+        }
+    }
+
+    #[test]
+    fn bye_does_not_wait_for_the_input_to_close() {
+        run(StillOpen(&session()), Vec::new()).unwrap();
     }
 
     struct Trickle<'a>(&'a [u8]);

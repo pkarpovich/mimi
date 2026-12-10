@@ -69,7 +69,7 @@ Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and 
 
 **A gap is a boundary.** Lost audio is a record of its own, ranges are contiguous, and nothing is concatenated across the hole: the pending phrases are printed, then the `gap`, and a new run starts at its end.
 
-**Only an end record completes a session.** End of input alone cannot tell a finished meeting from a killed recorder, so the first is exit 0 with `bye` and the second is exit 3. Nothing after the end record is looked at: the outcome must not depend on how the pipe cut the bytes into reads, and `bye` must not wait for the recorder to close the pipe.
+**Only an end record completes a session.** End of input alone cannot tell a finished meeting from a killed recorder, so only the first is exit 0 with `bye`. A killed recorder is exit 3 when the input stops between records, and exit 2, a truncated stream, when it stops inside one - the likelier cut, since a pcm record is far larger than a pipe takes at once - so exit 2 alone does not prove a protocol bug. Nothing after the end record is looked at: the outcome must not depend on how the pipe cut the bytes into reads, and `bye` must not wait for the recorder to close the pipe.
 
 **Limits live inside the decoders.** A length from the wire is checked before anything is allocated for it, and `Lines` refuses an over-long line as soon as the limit is passed rather than after a newline - a `read_line` followed by a length check has the line in memory by then. The library has no I/O: it takes byte slices and returns at most one record or line per call, and whoever owns a pipe feeds it.
 

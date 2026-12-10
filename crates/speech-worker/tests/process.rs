@@ -16,9 +16,10 @@ const POLL: Duration = Duration::from_millis(10);
 // thread can inherit the read end of stdout and keep it open after this side has dropped it.
 static SPAWN: Mutex<()> = Mutex::new(());
 
-enum Stdout {
-    Read,
-    Dropped,
+enum Dropped {
+    Neither,
+    Stdout,
+    Stderr,
 }
 
 struct Worker(Child);
@@ -62,7 +63,7 @@ fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
     })
 }
 
-fn work(input: Vec<u8>, stdout: Stdout) -> Outcome {
+fn work(input: Vec<u8>, dropped: Dropped) -> Outcome {
     let guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
     let child = Command::new(env!("CARGO_BIN_EXE_mimi-speech"))
         .stdin(Stdio::piped())
@@ -74,13 +75,17 @@ fn work(input: Vec<u8>, stdout: Stdout) -> Outcome {
     let mut worker = Worker(child);
     let Worker(child) = &mut worker;
     let mut stdin = child.stdin.take().unwrap();
-    let pipe = child.stdout.take().unwrap();
-    let stderr = drain(child.stderr.take().unwrap());
-    let stdout = match stdout {
-        Stdout::Read => Some(drain(pipe)),
-        Stdout::Dropped => {
-            drop(pipe);
-            None
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (stdout, stderr) = match dropped {
+        Dropped::Neither => (Some(drain(stdout)), Some(drain(stderr))),
+        Dropped::Stdout => {
+            drop(stdout);
+            (None, Some(drain(stderr)))
+        }
+        Dropped::Stderr => {
+            drop(stderr);
+            (Some(drain(stdout)), None)
         }
     };
     let writer = thread::spawn(move || {
@@ -97,7 +102,10 @@ fn work(input: Vec<u8>, stdout: Stdout) -> Outcome {
             Some(reader) => reader.join().unwrap(),
             None => Vec::new(),
         },
-        stderr: String::from_utf8(stderr.join().unwrap()).unwrap(),
+        stderr: match stderr {
+            Some(reader) => String::from_utf8(reader.join().unwrap()).unwrap(),
+            None => String::new(),
+        },
     }
 }
 
@@ -169,7 +177,7 @@ fn a_whole_session_is_answered_and_exits_0() {
         code,
         stdout,
         stderr,
-    } = work(input, Stdout::Read);
+    } = work(input, Dropped::Neither);
     assert_eq!(
         lines(&stdout),
         [
@@ -200,7 +208,7 @@ fn input_cut_inside_a_record_exits_2() {
         code,
         stdout,
         stderr,
-    } = work(input, Stdout::Read);
+    } = work(input, Dropped::Neither);
     assert_eq!(code, Some(2), "{stderr}");
     assert_eq!(lines(&stdout), [ready()]);
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
@@ -214,7 +222,7 @@ fn input_that_stops_without_end_exits_3() {
         code,
         stdout,
         stderr,
-    } = work(input, Stdout::Read);
+    } = work(input, Dropped::Neither);
     assert_eq!(code, Some(3), "{stderr}");
     assert_eq!(lines(&stdout), [ready()]);
 }
@@ -225,11 +233,25 @@ fn a_closed_stdout_exits_4_without_a_panic() {
         code,
         stdout: _,
         stderr,
-    } = work(hello(), Stdout::Dropped);
+    } = work(hello(), Dropped::Stdout);
     assert_eq!(code, Some(4), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert!(
         stderr.starts_with("mimi-speech: a line cannot be written: "),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_closed_stderr_keeps_the_exit_code() {
+    let mut input = hello();
+    let cut = pcm(0, 1_000);
+    input.extend_from_slice(&cut[..cut.len() / 2]);
+    let Outcome {
+        code,
+        stdout,
+        stderr: _,
+    } = work(input, Dropped::Stderr);
+    assert_eq!(code, Some(2));
+    assert_eq!(lines(&stdout), [ready()]);
 }

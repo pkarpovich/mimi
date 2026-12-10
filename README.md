@@ -202,7 +202,7 @@ Every event goes to stderr, so under the LaunchAgent the file to read is `~/Libr
 
 ## Development
 
-A Rust toolchain of 1.85 or newer (the crate is edition 2024) and the Xcode command line tools have to be there already; `.mise.toml` carries the tasks, not a toolchain pin.
+A Rust toolchain of 1.88 or newer (edition 2024, and the speech crates use let chains) and the Xcode command line tools have to be there already; `.mise.toml` carries the tasks, not a toolchain pin.
 
 ```sh
 mise run check   # cargo fmt --check, clippy -D warnings, cargo test
