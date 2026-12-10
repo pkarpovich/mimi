@@ -525,6 +525,7 @@ dependencies = [
 name = "speech-worker"
 version = "0.0.0"
 dependencies = [
+ "speech-host",
  "speech-protocol",
  "thiserror",
 ]

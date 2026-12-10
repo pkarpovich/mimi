@@ -285,10 +285,10 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 6: The real worker through the real supervisor
 
-- [ ] add `speech-host` to the dev-dependencies of `crates/speech-worker` and add `tests/host.rs`
-- [ ] write a test that starts a supervisor on `env!("CARGO_BIN_EXE_mimi-speech")`, offers 2.5 s of blocks at 24000 Hz with one hole and closes the tee: the transcript has `start`, `ready` with engine `inert`, the phrases of both lanes with the expected milliseconds, the `gap`, and `end` with outcome `complete`
-- [ ] write a test that closes the tee with no block: the transcript ends with `"no audio"` and the worker was reaped
-- [ ] run `mise run check` and the per-task gate - must pass before task 7
+- [x] add `speech-host` to the dev-dependencies of `crates/speech-worker` and add `tests/host.rs`
+- [x] write a test that starts a supervisor on `env!("CARGO_BIN_EXE_mimi-speech")`, offers 2.5 s of blocks at 24000 Hz with one hole and closes the tee: the transcript has `start`, `ready` with engine `inert`, the phrases of both lanes with the expected milliseconds, the `gap`, and `end` with outcome `complete`
+- [x] write a test that closes the tee with no block: the transcript ends with `"no audio"` and the worker was reaped
+- [x] run `mise run check` and the per-task gate - must pass before task 7
 
 ### Task 7: The tee in the writer
 
