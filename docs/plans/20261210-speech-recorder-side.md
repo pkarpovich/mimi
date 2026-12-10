@@ -138,7 +138,7 @@ every deadline, the outcome            <stem>.live.jsonl (monitor checks each li
 - An item is `Block { rate: Rate, position: u64, frames: u32, samples: Vec<f32> }`: interleaved stereo, `samples.len() == frames * 2`. `position` is the count of frames written to the file before this block.
 - `Tee::offer(block)` is `try_send`. A full queue returns the block's range to the caller as dropped; a disconnected queue says the feed is gone, and the writer stops offering for the rest of the session.
 - `Tee::close(ending)` publishes an `Ending` in a slot both ends share, then drops the sender. The ending is not an item of the queue, so a full queue cannot lose it. `Ending` is `Whole { position: u64 }` for a file that was written and closed without an error, `Failed { position: u64 }` for one that was not, or `Unsupported` for a client rate the wire cannot carry. `position` is the count of frames written. A `Tap` whose sender is gone with no ending published belongs to a writer thread that died.
-- `TEE_SLOTS` is 64, the slot count of the capture ring: 5.5 s of blocks at 48 kHz, 10.9 s at 24 kHz, at most 4 MB.
+- `TEE_SLOTS` is 512, one slot per written block, and a block is one IOProc callback of 512 frames: 5.5 s at 48 kHz, 10.9 s at 24 kHz, about 2 MB.
 
 The writer offers a block only after `file.write` returned `Ok` for it, never for `Conversion::Unknown` and never for zero frames. It copies `samples` into a new `Vec`, because the scratch is reused. The rate is the client rate turned into a `Rate` by a pure function, `rate_of(f64) -> Option<Rate>`: an `f64` that is not finite, not a whole number or outside `Rate`'s range closes the tee at once as `Unsupported`, logs one warning, and the recording goes on untouched.
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use speech_protocol::{RATE_MAX, RATE_MIN, Rate};
 
-pub const TEE_SLOTS: usize = 64;
+pub const TEE_SLOTS: usize = 512;
 
 /// Block is a piece of interleaved stereo the writer has written, `position` frames into the file.
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +148,15 @@ mod tests {
         assert_eq!(tap.take(WAIT), Taken::Block(block(0)));
         assert_eq!(tap.take(WAIT), Taken::Block(block(2)));
         assert_eq!(tap.take(WAIT), Taken::Idle);
+    }
+
+    #[test]
+    fn a_feed_that_stops_for_five_seconds_of_io_callbacks_loses_nothing() {
+        const CALLBACK: u64 = 512;
+        let (tee, _tap) = tee(TEE_SLOTS);
+        for index in 0..5 * 48_000 / CALLBACK {
+            assert_eq!(tee.offer(block(index * CALLBACK)), Offer::Queued);
+        }
     }
 
     #[test]
