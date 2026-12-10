@@ -105,9 +105,9 @@
 
 ### Task 7: a unit's place on the timeline
 
-- [ ] `src/place.rs`: `pub struct Placer` per lane with `new(rate: Rate, base: u64)`, `fed(&mut self, end: u64)` and `place(&mut self, first: u64, last: u64) -> Option<(u64, u64)>`, as in "Positions"
-- [ ] tests: 48000 Hz, base 0, frames 0 to 0 give 0 to 1920. A unit whose first frame is the previous unit's last frame starts at the previous end and is not empty. The same when the previous unit was placed earlier and `fed` then stopped 160 samples of 16 kHz after that frame's end, which is the least the engine can have received: the later unit is not empty. An end past what was fed is cut to it and the unit is not empty. A unit with no room left gives `None`. A base after a gap shifts everything. 44100 Hz gives 1764 per frame and never goes back. A frame number near `u64::MAX` does not overflow
-- [ ] run the gate
+- [x] `src/place.rs`: `pub struct Placer` per lane with `new(rate: Rate, base: u64)`, `fed(&mut self, end: u64)` and `place(&mut self, first: u64, last: u64) -> Option<(u64, u64)>`, as in "Positions"
+- [x] tests: 48000 Hz, base 0, frames 0 to 0 give 0 to 1920. A unit whose first frame is the previous unit's last frame starts at the previous end and is not empty. The same when the previous unit was placed earlier and `fed` then stopped 160 samples of 16 kHz after that frame's end, which is the least the engine can have received: the later unit is not empty. An end past what was fed is cut to it and the unit is not empty. A unit with no room left gives `None`. A base after a gap shifts everything. 44100 Hz gives 1764 per frame and never goes back. A frame number near `u64::MAX` does not overflow
+- [x] run the gate
 
 ### Task 8: the model directory and the sessions
 
