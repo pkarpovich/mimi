@@ -285,22 +285,24 @@ mod tests {
         let spoken = tokens(&ids, 0);
         let vocabulary = vocabulary();
 
-        for (size, silent_packets) in (1..=spoken.len()).flat_map(|size| [(size, 0), (size, 1)]) {
-            let mut words = Words::new(Arc::clone(&vocabulary));
-            let mut releases = Vec::new();
-            for packet in spoken.chunks(size) {
-                releases.extend(words.push(packet));
-                for _ in 0..silent_packets {
-                    releases.extend(words.push(&[]));
+        for size in 1..=spoken.len() {
+            for silent_packets in [0, 1] {
+                let mut words = Words::new(Arc::clone(&vocabulary));
+                let mut releases = Vec::new();
+                for packet in spoken.chunks(size) {
+                    releases.extend(words.push(packet));
+                    for _ in 0..silent_packets {
+                        releases.extend(words.push(&[]));
+                    }
                 }
-            }
-            releases.extend(words.finish(&[]));
+                releases.extend(words.finish(&[]));
 
-            let mut text = String::new();
-            for release in releases {
-                text.push_str(&release.text);
+                let mut text = String::new();
+                for release in releases {
+                    text.push_str(&release.text);
+                }
+                assert_eq!(text, vocabulary.text(&spoken), "packets of {size}");
             }
-            assert_eq!(text, vocabulary.text(&spoken), "packets of {size}");
         }
     }
 }

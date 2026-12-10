@@ -194,7 +194,7 @@ The file is mode `0600`, one JSON object per line, each line flushed as it is wr
 | `start` | `started_at`, `lanes` | the first line, written when the file is created, before the worker exists; `started_at` is the session's |
 | `ready` | `engine`, `rate` | the worker answered; `rate` is the rate of the audio it is given, which is what capture delivered first and can differ from the file's `sample_rate`; the times agree with the recording either way |
 | `phrase` | `lane`, `id`, `start_ms`, `end_ms`, `text` | a piece of the text heard on `microphone` (you) or `system` (everyone else), one word or several; `id` only ever grows |
-| `gap` | `start_ms`, `end_ms` | a stretch of the recording the worker was never given because it fell behind; the audio file holds it, the transcript does not |
+| `gap` | `start_ms`, `end_ms` | a stretch of the recording the worker was never given because it fell behind; the audio file holds it, the transcript does not. Audio between two gaps that lasts less than about 330 ms is not transcribed either |
 | `end` | `outcome`, `reason` | the last line: `complete`, or `incomplete` with a reason |
 
 Times are milliseconds from the first frame of the recording. A `text` that starts a word starts with a space, and one that continues the word before it does not. Write the texts of one lane one after another, with nothing between them, to get its transcript.

@@ -7,7 +7,6 @@ use crate::backlog::{Receiver, Sender, cost};
 use crate::engine::{Engine, EngineError, Unit};
 
 const READ_LEN: usize = 8192;
-/// GAP_COST keeps the gaps of a full backlog under half of what the host lets wait for an answer.
 const GAP_COST: u64 = 20;
 
 #[derive(Debug, Error)]

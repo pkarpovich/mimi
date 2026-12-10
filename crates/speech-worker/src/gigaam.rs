@@ -11,7 +11,7 @@ use crate::resample::Resampler;
 use crate::words::{Held, Vocabulary, Words};
 
 const NAME: &str = "gigaam-v4";
-const SHORTEST_RUN: usize = 10;
+const SHORTEST_RUN: usize = 32;
 
 pub trait Acoustics: Scorer {
     type State;
@@ -464,22 +464,22 @@ mod tests {
 
     #[test]
     fn a_run_too_short_for_a_word_is_not_encoded() {
-        let nine_frames = 320 + 8 * 160;
+        let one_frame_short = 320 + 30 * 160;
         let mut acoustics = Scripted::of(&[vec![]]);
 
         let mut stream = Stream::new(&acoustics, rate(16_000)).expect("a lane");
         stream
-            .push(&mut acoustics, &silence(nine_frames, 1))
+            .push(&mut acoustics, &silence(one_frame_short, 1))
             .expect("a push");
         stream.finish(&mut acoustics).expect("a finish");
         assert_eq!(acoustics.calls, []);
 
         let mut stream = Stream::new(&acoustics, rate(16_000)).expect("a lane");
         stream
-            .push(&mut acoustics, &silence(nine_frames + 160, 1))
+            .push(&mut acoustics, &silence(one_frame_short + 160, 1))
             .expect("a push");
         stream.finish(&mut acoustics).expect("a finish");
-        assert_eq!(acoustics.calls, [call(1, 10)]);
+        assert_eq!(acoustics.calls, [call(1, 32)]);
     }
 
     #[test]
