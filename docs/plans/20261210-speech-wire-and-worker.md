@@ -241,17 +241,17 @@ The worker's place at run time, for the next plan and for nothing in this one: b
 
 ### Task 3: The inert worker
 
-- [ ] create `crates/speech-worker` (`Cargo.toml` with `[[bin]] name = "mimi-speech"` and `path = "src/main.rs"`, `src/main.rs`) with `#![forbid(unsafe_code)]`, and add it to `members` and `default-members`
-- [ ] add the loop `run(input: impl Read, output: impl Write) -> Result<(), WorkerError>` with the rules of Technical Details: hello and `ready`, the contiguity check, one phrase per `rate` frames per lane with strictly increasing ids, gap, end and `bye`, nothing decoded after end, a flush after every line
-- [ ] make `main` run the loop on locked stdin and stdout, print one line on stderr for an error, and map each outcome to its exit code
-- [ ] write a test that hello at 24000 Hz with 2 lanes and 2.5 seconds of pcm in blocks of uneven length, then end, gives `ready`, two phrases per lane with the expected ranges, one shorter phrase per lane for the rest, and `bye` with the final position
-- [ ] write a test that a gap in the middle gives the pending phrases, then the `gap` line, then phrases that start at the gap's end, and that no phrase spans the gap
-- [ ] write tests that each of these is an error and prints no `bye`: pcm before hello (refused by the decoder), a second hello, a `protocol` the worker does not speak, a pcm record that overlaps the previous range, a pcm record that leaves a hole, an end record at another position, an end record at a position other than 0 right after hello
-- [ ] write a test that an input that ends between records without end is the "recorder is gone" outcome, and one that ends inside a record is a decoding error
-- [ ] write a test that the same stream gives the same output and outcome when the reader hands it over whole and one byte per read
-- [ ] write a test that bytes after the end record change neither the output nor the outcome
-- [ ] write a test that a writer answering `BrokenPipe` makes the loop return the "reader is gone" outcome without a panic
-- [ ] run `mise run check` and the per-task gate - must pass before task 4
+- [x] create `crates/speech-worker` (`Cargo.toml` with `[[bin]] name = "mimi-speech"` and `path = "src/main.rs"`, `src/main.rs`) with `#![forbid(unsafe_code)]`, and add it to `members` and `default-members`
+- [x] add the loop `run(input: impl Read, output: impl Write) -> Result<(), WorkerError>` with the rules of Technical Details: hello and `ready`, the contiguity check, one phrase per `rate` frames per lane with strictly increasing ids, gap, end and `bye`, nothing decoded after end, a flush after every line
+- [x] make `main` run the loop on locked stdin and stdout, print one line on stderr for an error, and map each outcome to its exit code
+- [x] write a test that hello at 24000 Hz with 2 lanes and 2.5 seconds of pcm in blocks of uneven length, then end, gives `ready`, two phrases per lane with the expected ranges, one shorter phrase per lane for the rest, and `bye` with the final position
+- [x] write a test that a gap in the middle gives the pending phrases, then the `gap` line, then phrases that start at the gap's end, and that no phrase spans the gap
+- [x] write tests that each of these is an error and prints no `bye`: pcm before hello (refused by the decoder), a second hello, a `protocol` the worker does not speak, a pcm record that overlaps the previous range, a pcm record that leaves a hole, an end record at another position, an end record at a position other than 0 right after hello
+- [x] write a test that an input that ends between records without end is the "recorder is gone" outcome, and one that ends inside a record is a decoding error
+- [x] write a test that the same stream gives the same output and outcome when the reader hands it over whole and one byte per read
+- [x] write a test that bytes after the end record change neither the output nor the outcome
+- [x] write a test that a writer answering `BrokenPipe` makes the loop return the "reader is gone" outcome without a panic
+- [x] run `mise run check` and the per-task gate - must pass before task 4
 
 ### Task 4: The worker as a process
 
