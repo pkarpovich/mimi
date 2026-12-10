@@ -193,7 +193,7 @@ Exit codes of `mimi-speech`:
 |---|---|
 | 0 | end record received, `bye` printed |
 | 2 | the stream broke a rule or could not be decoded; one line on stderr says which |
-| 3 | the input ended without an end record: the recorder is gone |
+| 3 | the input ended without an end record, or could not be read: the recorder is gone |
 | 4 | a line could not be written: the reader is gone |
 
 Rust ignores `SIGPIPE`, so a closed stdout arrives as a write error and is code 4, not a signal and not a panic.
@@ -265,12 +265,12 @@ The worker's place at run time, for the next plan and for nothing in this one: b
 
 ### Task 5: Verify acceptance criteria
 
-- [ ] verify every property in the Overview against the code and the tests
-- [ ] run `mise run check` and `cargo +1.100.0 clippy --all-targets -- -D warnings`
-- [ ] run `cargo build --release` and verify `target/release/mimi-speech` exists
-- [ ] run `scripts/bundle.sh target/release/mimi <a temporary directory>` with no identity and verify `Contents/MacOS` holds `mimi` and nothing else
-- [ ] verify `cargo tree -p mimi` names neither new crate
-- [ ] verify `git diff --stat origin/main -- src build.rs scripts mimi.entitlements` is empty
+- [x] verify every property in the Overview against the code and the tests
+- [x] run `mise run check` and `cargo +1.100.0 clippy --all-targets -- -D warnings`
+- [x] run `cargo build --release` and verify `target/release/mimi-speech` exists
+- [x] run `scripts/bundle.sh target/release/mimi <a temporary directory>` with no identity and verify `Contents/MacOS` holds `mimi` and nothing else
+- [x] verify `cargo tree -p mimi` names neither new crate
+- [x] verify `git diff --stat origin/main -- src build.rs scripts mimi.entitlements` is empty
 
 ### Task 6: Update documentation
 
