@@ -214,15 +214,15 @@ The worker's place at run time, for the next plan and for nothing in this one: b
 
 ### Task 1: The workspace and the record header
 
-- [ ] add `[workspace]` to the root `Cargo.toml` with `members = ["crates/speech-protocol"]` and `default-members = [".", "crates/speech-protocol"]`; the worker joins in task 3, when it has code
-- [ ] create `crates/speech-protocol` (`Cargo.toml`, `src/lib.rs`) with `#![forbid(unsafe_code)]`, the header type, the record kinds, the limits as `pub const`, the error enum, `encode` of a header to its 24 bytes and `decode` from them, given the lane count, with every check of Technical Details
-- [ ] in `.github/workflows/release.yml`, make "Tag matches the crate version" select the package whose `name` is `mimi` instead of the first one
-- [ ] verify with `cargo metadata --no-deps --format-version 1` that `workspace_default_members` names both packages, and that the release step's expression, run locally, prints the version of `mimi`
-- [ ] write a test of each kind's header against golden bytes written out in the test
-- [ ] write a round-trip test per kind
-- [ ] write one rejection test each: wrong magic, unknown kind, non-zero reserved byte, hello payload over `HELLO_MAX`, pcm frames of 0 and over `FRAMES_MAX`, pcm payload that disagrees with `frames * lanes * 4`, a header whose frames and payload length are both `u32::MAX`, gap or end with a payload, gap with 0 frames, end with frames, a range whose end does not fit a `u64`
-- [ ] write a test that the largest valid pcm header (`FRAMES_MAX` frames, 8 lanes) is accepted
-- [ ] run `mise run check` and the per-task gate - must pass before task 2
+- [x] add `[workspace]` to the root `Cargo.toml` with `members = ["crates/speech-protocol"]` and `default-members = [".", "crates/speech-protocol"]`; the worker joins in task 3, when it has code
+- [x] create `crates/speech-protocol` (`Cargo.toml`, `src/lib.rs`) with `#![forbid(unsafe_code)]`, the header type, the record kinds, the limits as `pub const`, the error enum, `encode` of a header to its 24 bytes and `decode` from them, given the lane count, with every check of Technical Details
+- [x] in `.github/workflows/release.yml`, make "Tag matches the crate version" select the package whose `name` is `mimi` instead of the first one
+- [x] verify with `cargo metadata --no-deps --format-version 1` that `workspace_default_members` names both packages, and that the release step's expression, run locally, prints the version of `mimi`
+- [x] write a test of each kind's header against golden bytes written out in the test
+- [x] write a round-trip test per kind
+- [x] write one rejection test each: wrong magic, unknown kind, non-zero reserved byte, hello payload over `HELLO_MAX`, pcm frames of 0 and over `FRAMES_MAX`, pcm payload that disagrees with `frames * lanes * 4`, a header whose frames and payload length are both `u32::MAX`, gap or end with a payload, gap with 0 frames, end with frames, a range whose end does not fit a `u64`
+- [x] write a test that the largest valid pcm header (`FRAMES_MAX` frames, 8 lanes) is accepted
+- [x] run `mise run check` and the per-task gate - must pass before task 2
 
 ### Task 2: Hello, the record decoder and the lines
 

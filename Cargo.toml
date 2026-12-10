@@ -3,6 +3,10 @@ name = "mimi"
 version = "0.2.2"
 edition = "2024"
 
+[workspace]
+members = ["crates/speech-protocol"]
+default-members = [".", "crates/speech-protocol"]
+
 [dependencies]
 argh = "0.1.19"
 block2 = "0.6.2"
