@@ -2,6 +2,7 @@
 
 pub mod backlog;
 pub mod engine;
+pub mod gigaam;
 pub mod greedy;
 pub mod inert;
 pub mod mel;

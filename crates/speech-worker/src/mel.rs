@@ -4,7 +4,7 @@ const SAMPLE_RATE: f64 = 16_000.0;
 const WINDOW: usize = 320;
 const HOP: usize = 160;
 const BINS: usize = WINDOW / 2 + 1;
-const FILTERS: usize = 64;
+pub(crate) const FILTERS: usize = 64;
 
 pub struct Mel {
     window: [f64; WINDOW],
