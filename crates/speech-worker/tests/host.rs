@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
@@ -68,10 +69,14 @@ impl Drop for Running {
 }
 
 fn start(dir: &TempDir) -> (Running, Tee) {
+    start_with(dir, Vec::new())
+}
+
+fn start_with(dir: &TempDir, arguments: Vec<OsString>) -> (Running, Tee) {
     let TempDir(path) = dir;
     let settings = Settings {
         program: PathBuf::from(env!("CARGO_BIN_EXE_mimi-speech")),
-        arguments: Vec::new(),
+        arguments,
         partial: path.join("meeting.aac.partial"),
         started_at: STARTED_AT.to_owned(),
         timeouts: Timeouts::default(),
@@ -132,4 +137,25 @@ fn a_recording_with_no_block_has_no_audio_and_leaves_no_worker() {
             r#"{"kind":"end","outcome":"incomplete","reason":"no audio"}"#,
         ]
     );
+}
+
+#[test]
+fn a_missing_model_ends_the_transcript_as_no_model() {
+    let dir = TempDir::new("no-model");
+    let TempDir(path) = &dir;
+    let arguments = vec![
+        OsString::from("--model"),
+        path.join("model").into_os_string(),
+    ];
+    let (running, tee) = start_with(&dir, arguments);
+
+    assert_eq!(running.finished(), Outcome::Incomplete(Reason::NoModel));
+    assert_eq!(
+        dir.lines(),
+        [
+            START,
+            r#"{"kind":"end","outcome":"incomplete","reason":"no model"}"#,
+        ]
+    );
+    drop(tee);
 }

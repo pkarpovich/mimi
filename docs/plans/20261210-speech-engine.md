@@ -135,12 +135,12 @@
 
 ### Task 10: the worker takes `--model`, the recorder passes it
 
-- [ ] `crates/speech-worker/src/main.rs`: `mimi-speech --model <dir>` starts the reader thread first, then opens the model on the main thread, then takes records and runs `GigaAm`. The reader takes audio off the pipe while the model loads. Any `ModelError` goes to stderr in one line and the process exits with `EXIT_NO_MODEL`, without a line on stdout and without waiting for the reader. Without arguments the engine is the inert one. Any other argument is a usage line on stderr and exit code 64
-- [ ] `src/speech.rs`: the model directory is `~/Library/Application Support/mimi/models/gigaam-v4`, from the home directory `main` already resolves. `beside` gets it as a parameter and does not look at it: every worker gets `--model <dir>`, and the worker alone judges the model. A model that is installed while the daemon runs is used by the next session
-- [ ] `tests/process.rs`: `--model` with a directory that does not exist exits 5 and prints no line on stdout. An unknown argument exits 64
-- [ ] `tests/host.rs`: the real worker with `--model` on a missing directory, through the real supervisor: the transcript has `start` and `end` with `incomplete` and `no model`
-- [ ] test in `src/speech.rs`: the arguments of a session are `--model` and the path
-- [ ] run the gate
+- [x] `crates/speech-worker/src/main.rs`: `mimi-speech --model <dir>` starts the reader thread first, then opens the model on the main thread, then takes records and runs `GigaAm`. The reader takes audio off the pipe while the model loads. Any `ModelError` goes to stderr in one line and the process exits with `EXIT_NO_MODEL`, without a line on stdout and without waiting for the reader. Without arguments the engine is the inert one. Any other argument is a usage line on stderr and exit code 64
+- [x] `src/speech.rs`: the model directory is `~/Library/Application Support/mimi/models/gigaam-v4`, from the home directory `main` already resolves. `beside` gets it as a parameter and does not look at it: every worker gets `--model <dir>`, and the worker alone judges the model. A model that is installed while the daemon runs is used by the next session
+- [x] `tests/process.rs`: `--model` with a directory that does not exist exits 5 and prints no line on stdout. An unknown argument exits 64
+- [x] `tests/host.rs`: the real worker with `--model` on a missing directory, through the real supervisor: the transcript has `start` and `end` with `incomplete` and `no model`
+- [x] test in `src/speech.rs`: the arguments of a session are `--model` and the path
+- [x] run the gate
 
 ### Task 11: the parity command, and the worker in the bundle
 

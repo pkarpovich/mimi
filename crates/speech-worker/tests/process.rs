@@ -6,7 +6,7 @@ use std::sync::{Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use speech_protocol::{Header, Hello, Kind, Lanes, Line, Lines, PROTOCOL, Rate};
+use speech_protocol::{EXIT_NO_MODEL, Header, Hello, Kind, Lanes, Line, Lines, PROTOCOL, Rate};
 
 const RATE: u32 = 44_100;
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -64,8 +64,13 @@ fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
 }
 
 fn work(input: Vec<u8>, dropped: Dropped) -> Outcome {
+    run(&[], input, dropped)
+}
+
+fn run(arguments: &[&str], input: Vec<u8>, dropped: Dropped) -> Outcome {
     let guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
     let child = Command::new(env!("CARGO_BIN_EXE_mimi-speech"))
+        .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -254,4 +259,39 @@ fn a_closed_stderr_keeps_the_exit_code() {
     } = work(input, Dropped::Stderr);
     assert_eq!(code, Some(2));
     assert_eq!(lines(&stdout), [ready()]);
+}
+
+#[test]
+fn a_missing_model_exits_5_without_a_line() {
+    let mut input = hello();
+    input.extend(pcm(0, 1_000));
+    let Outcome {
+        code,
+        stdout,
+        stderr,
+    } = run(
+        &["--model", "/nonexistent/mimi-model"],
+        input,
+        Dropped::Neither,
+    );
+    assert_eq!(code, Some(i32::from(EXIT_NO_MODEL)), "{stderr}");
+    assert_eq!(stdout, b"");
+    assert_eq!(
+        stderr,
+        "mimi-speech: no model directory at /nonexistent/mimi-model\n"
+    );
+}
+
+#[test]
+fn an_unknown_argument_exits_64() {
+    for arguments in [&["--verbose"][..], &["--model"], &["--model", "a", "b"]] {
+        let Outcome {
+            code,
+            stdout,
+            stderr,
+        } = run(arguments, Vec::new(), Dropped::Neither);
+        assert_eq!(code, Some(64), "{arguments:?}: {stderr}");
+        assert_eq!(stdout, b"");
+        assert_eq!(stderr, "mimi-speech: usage: mimi-speech [--model <dir>]\n");
+    }
 }
