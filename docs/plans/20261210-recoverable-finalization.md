@@ -355,12 +355,12 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 8: Verify acceptance criteria
 
-- [ ] verify every property in the Overview against the code and the tests
-- [ ] verify no test added by this plan sleeps to prove an order
-- [ ] run `mise run check`
-- [ ] run `cargo +1.100.0 clippy --all-targets -- -D warnings`
-- [ ] run the unsafe containment grep
-- [ ] verify every new module file is declared with `mod`
+- [x] verify every property in the Overview against the code and the tests
+- [x] verify no test added by this plan sleeps to prove an order
+- [x] run `mise run check`
+- [x] run `cargo +1.100.0 clippy --all-targets -- -D warnings`
+- [x] run the unsafe containment grep
+- [x] verify every new module file is declared with `mod`
 
 ### Task 9: Update documentation
 
