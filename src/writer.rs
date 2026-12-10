@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -46,6 +47,8 @@ pub enum WriterError {
     ConverterConfig(i32),
     #[error("writing to the audio file failed with status {0}")]
     Write(i32),
+    #[error("closing the audio file failed with status {0}")]
+    Close(i32),
     #[error("the writer thread ended before the file was complete")]
     Panicked,
 }
@@ -173,7 +176,7 @@ fn run(
     let mut silence = Silence::new(SILENCE_WINDOW);
     let mut session = Verdict::Undecided;
     let mut encoding = Encoding::new(consumer.frames_per_block());
-    loop {
+    let verdict = 'recording: loop {
         let stop = match stopping.try_recv() {
             Ok(()) => Stopping::Yes,
             Err(TryRecvError::Disconnected) => Stopping::Yes,
@@ -197,14 +200,18 @@ fn run(
                 continue;
             };
             errors.set(error);
-            return settled(session, silence.verdict());
+            break 'recording settled(session, silence.verdict());
         }
 
         match stop {
-            Stopping::Yes => return settled(session, silence.verdict()),
+            Stopping::Yes => break settled(session, silence.verdict()),
             Stopping::No => thread::sleep(DRAIN_INTERVAL),
         }
+    };
+    if let Err(error) = file.close() {
+        errors.set(error);
     }
+    verdict
 }
 
 /// Encoding is what the writer thread carries from one block to the next.
@@ -460,6 +467,15 @@ impl AacFile {
             return Err(WriterError::Create(status));
         }
         Ok(Self { file, bit_rate })
+    }
+
+    fn close(self) -> Result<(), WriterError> {
+        let file = ManuallyDrop::new(self);
+        let status = unsafe { ExtAudioFileDispose(file.file) };
+        if status != 0 {
+            return Err(WriterError::Close(status));
+        }
+        Ok(())
     }
 
     fn set_client_format(&self, sample_rate: f64) -> Result<(), WriterError> {
@@ -1081,6 +1097,7 @@ mod tests {
             | WriterError::BitRate(_)
             | WriterError::ConverterConfig(_)
             | WriterError::Write(_)
+            | WriterError::Close(_)
             | WriterError::Panicked => panic!("expected a create error, got {error}"),
         }
     }

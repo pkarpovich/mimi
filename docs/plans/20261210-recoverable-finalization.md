@@ -255,16 +255,16 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 1: A source and a remux that fail instead of truncating
 
-- [ ] in `src/writer.rs` add `AacFile::close(self) -> Result<(), WriterError>` that returns the status of `ExtAudioFileDispose` without disposing twice, make the writer thread close the recording through it when it stops, and put a failed close into the shared error slot, as a new `WriterError` variant, so the session reports `Written::Failed`
-- [ ] in `src/macos/audiofile.rs` add `File::close(self) -> Result<(), i32>` that returns the status of `AudioFileClose`, and keep `Drop` for the paths that do not call it, without closing twice
-- [ ] in `src/remux.rs` make a short write an error, compare the packets written with the source's packet count before returning, and close the output through `File::close`; add the `RemuxError` variants this needs
-- [ ] keep `Empty` for a source that opens and holds no packet
-- [ ] write a test that a fixture encoded through `writer::spawn` under the name `<stem>.aac.partial` remuxes into `<stem>.m4a.partial`, and that the result reopens with the same packet count
-- [ ] write a test that the same fixture with its last few hundred bytes cut off remuxes to the whole packets it still holds, and that the packet count of the result equals the count the cut source reports
-- [ ] write a test that a 0-byte source is an error
-- [ ] write a test for the comparison of expected and written packets as a pure function (equal, fewer)
-- [ ] verify the existing writer tests still report no error for a recording that closed cleanly
-- [ ] run `mise run check` and the per-task gate - must pass before task 2
+- [x] in `src/writer.rs` add `AacFile::close(self) -> Result<(), WriterError>` that returns the status of `ExtAudioFileDispose` without disposing twice, make the writer thread close the recording through it when it stops, and put a failed close into the shared error slot, as a new `WriterError` variant, so the session reports `Written::Failed`
+- [x] in `src/macos/audiofile.rs` add `File::close(self) -> Result<(), i32>` that returns the status of `AudioFileClose`, and keep `Drop` for the paths that do not call it, without closing twice
+- [x] in `src/remux.rs` make a short write an error, compare the packets written with the source's packet count before returning, and close the output through `File::close`; add the `RemuxError` variants this needs
+- [x] keep `Empty` for a source that opens and holds no packet
+- [x] write a test that a fixture encoded through `writer::spawn` under the name `<stem>.aac.partial` remuxes into `<stem>.m4a.partial`, and that the result reopens with the same packet count
+- [x] write a test that the same fixture with its last few hundred bytes cut off remuxes to the whole packets it still holds, and that the packet count of the result equals the count the cut source reports
+- [x] write a test that a 0-byte source is an error
+- [x] write a test for the comparison of expected and written packets as a pure function (equal, fewer)
+- [x] verify the existing writer tests still report no error for a recording that closed cleanly
+- [x] run `mise run check` and the per-task gate - must pass before task 2
 
 ### Task 2: The start record and the lease
 
