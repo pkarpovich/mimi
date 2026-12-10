@@ -99,10 +99,23 @@ pub struct StartRecord {
     pub hook: CompletionHook,
 }
 
+/// Locked is a locked start record that unlocks when dropped.
+#[derive(Debug)]
+pub struct Locked(File);
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let Self(file) = self;
+        // A child being spawned holds a copy of the descriptor until it execs, so closing alone
+        // can leave the record locked after its owner is gone.
+        let _ = file.unlock();
+    }
+}
+
 /// Lease is the hold a session keeps on its start record for as long as it lives.
 #[derive(Debug)]
 pub enum Lease {
-    Held { _record: File, path: PathBuf },
+    Held { _record: Locked, path: PathBuf },
     Absent,
 }
 
@@ -451,7 +464,7 @@ pub fn reserve(
                     return Ok((
                         partial,
                         Lease::Held {
-                            _record: file,
+                            _record: Locked(file),
                             path,
                         },
                     ));
@@ -830,6 +843,26 @@ mod tests {
 
         assert_eq!(macos::try_lock(&other), Lock::HeldByAnother);
         drop(lease);
+        assert_eq!(macos::try_lock(&other), Lock::Taken);
+    }
+
+    #[test]
+    fn a_dropped_lease_frees_the_record_even_while_its_descriptor_has_a_copy() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "zoom");
+        let (_partial, lease) = claim(dir.path(), &stem);
+        let Lease::Held {
+            _record: Locked(file),
+            path,
+        } = &lease
+        else {
+            panic!("the temporary directory has file locks");
+        };
+        let _copy = file.try_clone().expect("copy the descriptor");
+        let other = File::open(path).expect("open the record");
+
+        drop(lease);
+
         assert_eq!(macos::try_lock(&other), Lock::Taken);
     }
 

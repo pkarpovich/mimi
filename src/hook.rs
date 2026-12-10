@@ -1856,9 +1856,11 @@ mod tests {
         });
         assert!(!delivered(&sidecar));
 
-        clock.advance(RETRY_BASE);
+        // The hook thread reads the clock for the retry some time after the run, so a single
+        // advance can land before that reading and the retry never comes due.
         eventually("a delivery mimi could not record was dropped", || {
-            ran.ran().len() == 2
+            clock.advance(RETRY_BASE);
+            ran.ran().len() >= 2
         });
         raised.request();
         thread.join().expect("the hook thread");

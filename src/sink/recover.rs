@@ -10,9 +10,9 @@ use serde::Deserialize;
 use tracing::{info, warn};
 
 use super::{
-    AUDIO_EXTENSION, Audio, Cleanup, Lease, LocalFolder, Origin, PARTIAL_EXTENSION, Recording,
-    SIDECAR_EXTENSION, StartRecord, Step, audio_path, beside, clean, lacks_flock, m4a_partial_path,
-    partial_path, regular_file, remove, staged_path, start_record_path,
+    AUDIO_EXTENSION, Audio, Cleanup, Lease, LocalFolder, Locked, Origin, PARTIAL_EXTENSION,
+    Recording, SIDECAR_EXTENSION, StartRecord, Step, audio_path, beside, clean, lacks_flock,
+    m4a_partial_path, partial_path, regular_file, remove, staged_path, start_record_path,
 };
 use crate::capture::Verdict;
 use crate::macos::{self, Lock};
@@ -139,12 +139,13 @@ impl LocalFolder {
 
     fn recover_session(&self, dir: &Path, stem: &str) {
         let path = start_record_path(dir, stem);
-        let Some(file) = take(&path) else {
+        let Some(record) = take(&path) else {
             return;
         };
-        let found = observe(dir, stem, &file);
+        let Locked(file) = &record;
+        let found = observe(dir, stem, file);
         let lease = Lease::Held {
-            _record: file,
+            _record: record,
             path,
         };
         match decide(found) {
@@ -292,7 +293,7 @@ fn report_unclaimed(dir: &Path, recording: Vec<String>) {
     }
 }
 
-fn take(path: &Path) -> Option<File> {
+fn take(path: &Path) -> Option<Locked> {
     let opened = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -332,7 +333,7 @@ fn take(path: &Path) -> Option<File> {
     if named.dev() != held.dev() || named.ino() != held.ino() {
         return None;
     }
-    Some(file)
+    Some(Locked(file))
 }
 
 fn observe(dir: &Path, stem: &str, file: &File) -> Found {

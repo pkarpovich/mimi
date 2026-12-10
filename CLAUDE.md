@@ -108,7 +108,7 @@ Microphone and system audio stay separate concepts from the IOProc all the way t
 
 ## A session is claimed by a start record that holds a lock
 
-`sink::reserve` claims a stem by creating `<stem>.json.partial` with an exclusive `flock`, then the `.aac.partial`, then checks the completed siblings, and only then writes the record. The open descriptor is the lease: it travels with the session and is released after the commit. A start record nobody holds is an interrupted session, and an empty one never became eligible. Recovery can take an empty record between its creation and its lock, so a reservation whose record has no name left (`nlink` 0) moves to the next suffix.
+`sink::reserve` claims a stem by creating `<stem>.json.partial` with an exclusive `flock`, then the `.aac.partial`, then checks the completed siblings, and only then writes the record. The open descriptor is the lease: it travels with the session and is released after the commit. A start record nobody holds is an interrupted session, and an empty one never became eligible. The lease unlocks explicitly when dropped, not by closing alone: a child being spawned for the hook holds a copy of every descriptor until it execs. Recovery can take an empty record between its creation and its lock, so a reservation whose record has no name left (`nlink` 0) moves to the next suffix.
 
 **A start record is only ever opened close-on-exec.** `std` does this by default, and any other way of opening one must keep it: a lease the hook's child inherits makes a dead daemon's session look live for as long as that child runs.
 
