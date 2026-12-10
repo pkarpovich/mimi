@@ -326,8 +326,9 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 10: Update documentation
 
-- [ ] `README.md`: document `live_transcript`, the file it produces, each line and each outcome, that the worker is not in the released app yet, and that the file is not handed to `on_complete`
-- [ ] `CLAUDE.md`: add `crates/speech-host` to the module layout; add a section on the recorder side with the reasons from this plan (why a crate, why three threads, why the control thread never writes and never waits for a disk before it reports a reap, why the tee carries positions and why its ending is not a queue item, why a record is entered in the ledger before it is written and one at a time, why the worker shares the recorder's process group, why the session loop never joins speech and beginning a transcript only starts a thread, why the exit drains for a fixed time before it cancels, why a new session cancels the old worker and a third is refused)
+- [x] `README.md`: document `live_transcript`, the file it produces, each line and each outcome, that the worker is not in the released app yet, and that the file is not handed to `on_complete`
+- [x] `CLAUDE.md`: add `crates/speech-host` to the module layout; add a section on the recorder side with the reasons from this plan (why a crate, why three threads, why the control thread never writes and never waits for a disk before it reports a reap, why the tee carries positions and why its ending is not a queue item, why a record is entered in the ledger before it is written and one at a time, why the worker shares the recorder's process group, why the session loop never joins speech and beginning a transcript only starts a thread, why the exit drains for a fixed time before it cancels, why a new session cancels the old worker and a third is refused)
+! the worker shares the recorder's process group, so a Ctrl-C in a terminal signals it too: the open transcript of a foreground run ends as `worker exited`, not `complete`. README and CLAUDE.md say so; the code is as the plan has it
 
 ## Post-Completion
 
