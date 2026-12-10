@@ -21,7 +21,9 @@ src/capture/silence.rs  pure all-zero detection over a window
 src/capture/devices.rs  pure rebuild decision over devices and rate
 src/writer.rs           ExtAudioFile ADTS AAC writer, stereo fold, resampling        (unsafe)
 src/remux.rs            ADTS -> m4a packet copy at completion
-src/sink.rs             Sink trait, local-folder implementation, sidecar JSON
+src/sink.rs             Sink trait, local folder, start record and lease, commit order, sidecar JSON
+src/sink/recover.rs     completion of the sessions a dead daemon left, pure recovery decision
+src/finish.rs           the deferred sink: the finisher thread
 src/hook.rs             completion-hook thread: sidecar ledger, shell run, retry
 src/executable.rs       the running binary's identity, and the watch that retires the daemon when it is swapped
 src/service.rs          launchd agent install/uninstall
@@ -104,11 +106,45 @@ The IOProc runs on a real-time thread and must not allocate, lock, block or touc
 
 Microphone and system audio stay separate concepts from the IOProc all the way to the writer. The ring carries them apart. They are folded into interleaved stereo in exactly one place, `writer::fold`: left is the microphone, right is the system mixdown, and when the microphone track is absent its channel is silence rather than a copy of the system track.
 
+## A session is claimed by a start record that holds a lock
+
+`sink::reserve` claims a stem by creating `<stem>.json.partial` with an exclusive `flock`, then the `.aac.partial`, then checks the completed siblings, and only then writes the record. The open descriptor is the lease: it travels with the session and is released after the commit. A start record nobody holds is an interrupted session, and an empty one never became eligible. Recovery can take an empty record between its creation and its lock, so a reservation whose record has no name left (`nlink` 0) moves to the next suffix.
+
+**A start record is only ever opened close-on-exec.** `std` does this by default, and any other way of opening one must keep it: a lease the hook's child inherits makes a dead daemon's session look live for as long as that child runs.
+
+The lock is on a file mimi alone opens, not on the audio: the writer reopens the audio path through `ExtAudioFile`, and whether AudioToolbox takes a lock of its own is unknown. It is one lock per session, not one per directory, because a directory lock would make a session start wait for a recovery.
+
+On a file system without `flock` (`ENOTSUP`, `EOPNOTSUPP`) the session still records, with no start record and no recovery. A record written without a held lock would look abandoned to a recorder that can lock it. Nothing is unlinked after the failed open: an error from `open` is no proof of owning what the path names by then.
+
+## The sidecar rename is the commit point
+
+One function commits, for a normal end and for recovery alike: remux into `<stem>.m4a.partial` and rename; write the sidecar into `<stem>.json.staged` and rename; remove the source and the staging files; remove the start record; notify the hook. Before the sidecar rename the ADTS source is intact, so an error returns and leaves every file for recovery. After it the recording is complete and everything else is cleanup. The start record goes last, and only when the other removals succeeded: without it a leftover source is an audio file recovery never touches. A completed recording has one audio file, so a failed remux also removes an `.m4a` that an earlier attempt promoted.
+
+That order only holds because nothing reports success on a truncated file: the writer closes the recording explicitly and a failed close is `Written::Failed`, and in the remux a short write, a packet count that differs from the source's and a failed close of the output are all errors.
+
+The target failure is a killed process, not power loss, so there is no directory `fsync` and no `F_FULLFSYNC`.
+
+## Recovery completes what a dead daemon left
+
+`LocalFolder::recover` runs at startup on a thread of its own. It walks the start records, takes the lock of each one nobody holds without ever waiting for it, checks that the locked descriptor is still the file the name points at, and passes what is on disk to the pure `decide`. A combination the commit order cannot produce - an `.m4a` with neither a sidecar nor a source is one - is reported and left alone. A file that cannot be read as audio is never deleted for that reason: only size 0 means nothing was recorded.
+
+It touches only sessions that have a start record. A `*.aac.partial` without one is named in the log and left, with no age heuristic: nothing proves who owns it and there is nothing to describe it with. A 0-byte audio file beside an empty start record also stays, because a recorder that does not know start records and shares the directory holds exactly such a file until its first packets are flushed.
+
+Recovery is a thread apart from the finisher: on one thread it would need priorities between interrupted sessions and live endings, and the lease already keeps the two apart. A recovered sidecar is `pending` only when a hook was configured both when the session started and now, so recovery publishes nothing the hook was not meant to see.
+
+## Finalization runs off the session loop
+
+`finish::Deferred` is a `Sink` that hands each ending to a finisher thread, so the loop goes back to watching the microphone without waiting for the remux or the sidecar. It decorates the sink instead of adding a second trait to the session loop. The queue is unbounded: an ending is a `Recording` and a lease, so a bound saves nothing, and a refused ending would wait for the next start. If the finisher has died, the ending is dropped with its lease and recovery completes it at the next start - finishing on the caller's thread would bring the wait back, and a panic in `accept` would take the session thread with it.
+
+`Writer::finish` stays on the loop. It is one drain and one close on the same disk the loop already needs to create the next session's files, and keeping it there keeps the verdict and the write error synchronous and `Recording` a plain value.
+
+**The exit order** is `run_until_exit` in `main`: the session loop returns, the shutdown flag is raised, then the deferred sink, the recovery thread and the hook are joined in that order. Raising the flag first is what stops a running hook command from holding the process, and stops recovery before its next start record. The first two joins have no time bound: they wait for the endings already queued and for the one session recovery is in.
+
 ## The completion hook delivers from the sidecar, not from memory
 
 `on_complete` is one shell command run for every recording that completes while it is configured, until a run exits 0. The command is opaque; what mimi owes it is delivery, and the reasoning behind how that delivery is arranged is here rather than in comments.
 
-**The sidecar is the only state.** There is no queue file, no marker file, no in-memory list that has to survive anything. `LocalFolder::accept` writes `"on_complete": {"state": "pending"}` in the same write that creates the sidecar - not a second write afterwards - so no completed recording ever exists on disk without its pending mark, and a `kill -9` between the two writes is a window that does not exist. The hook thread rewrites the field to `done` with an `at` after the run that succeeded, through a `<sidecar>.tmp` at mode 0600 and a rename, so a crash mid-rewrite leaves the sidecar as it was: still pending, delivered again later. `write_private` fsyncs before it returns, so the rename cannot publish a name whose contents never reached the disk. That is why the command has to be idempotent - a hook that exited 0 and then lost the rewrite is run again at the next start. It is also why a rewrite that fails because the sidecar is *gone* ends the job rather than retrying it: the sidecar is the state, so a command that moved or deleted its own `MIMI_SIDECAR` after exiting 0 has left nothing pending, and the next start's scan would not find it either. Retrying that one on a timer is the one way this design can run a command forever - every 30 minutes at the cap, over a recording no ledger entry names any more.
+**The sidecar is the only state.** There is no queue file, no marker file, no in-memory list that has to survive anything. The commit writes `"on_complete": {"state": "pending"}` into the staged sidecar that is then renamed into place - not in a second write afterwards - so no completed recording ever exists on disk without its pending mark, and there is no window between two writes for a `kill -9` to land in. The hook thread rewrites the field to `done` with an `at` after the run that succeeded, through a `<sidecar>.tmp` at mode 0600 and a rename, so a crash mid-rewrite leaves the sidecar as it was: still pending, delivered again later. `write_private` fsyncs before it returns, so the rename cannot publish a name whose contents never reached the disk. That is why the command has to be idempotent - a hook that exited 0 and then lost the rewrite is run again at the next start. It is also why a rewrite that fails because the sidecar is *gone* ends the job rather than retrying it: the sidecar is the state, so a command that moved or deleted its own `MIMI_SIDECAR` after exiting 0 has left nothing pending, and the next start's scan would not find it either. Retrying that one on a timer is the one way this design can run a command forever - every 30 minutes at the cap, over a recording no ledger entry names any more.
 
 **The startup scan looks at `pending` only.** A sidecar with no `on_complete` field is not the hook's business: it was written before the hook was configured, and enabling a hook must not publish the archive retroactively. `Ledger.file` is `Option<String>` for the same reason - a sidecar from before this feature carries no `file` either, and it has to be passed over silently rather than warned about as unparsable. The cases that do warn are a sidecar that cannot be read or parsed at all, and a pending one that names no recording or whose audio is gone. An `output_dir` that does not exist yet is not one of them: `session::start_session` creates it on the first meeting, and the hook thread is spawned before that, so `scan` treats `NotFound` as an empty directory rather than warning on every start until the first recording exists.
 

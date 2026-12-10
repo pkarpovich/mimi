@@ -364,8 +364,8 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 9: Update documentation
 
-- [ ] `README.md`: the file table (the start record, the staging names, that `.aac` is now only the fallback), the sidecar fields `recovered` and `dropped_blocks`, what recovery does and what it does not restore (the counters, the exact end time), that an audio file without a start record is left alone
-- [ ] `CLAUDE.md`: the module layout (`src/finish.rs`), a section on the start record, the lease, the commit order and recovery with the reasons from Rejected alternatives, the exit order, the sentence in the hook section about how the sidecar is written, and the rule that a start record is only ever opened close-on-exec
+- [x] `README.md`: the file table (the start record, the staging names, that `.aac` is now only the fallback), the sidecar fields `recovered` and `dropped_blocks`, what recovery does and what it does not restore (the counters, the exact end time), that an audio file without a start record is left alone
+- [x] `CLAUDE.md`: the module layout (`src/finish.rs`), a section on the start record, the lease, the commit order and recovery with the reasons from Rejected alternatives, the exit order, the sentence in the hook section about how the sidecar is written, and the rule that a start record is only ever opened close-on-exec
 
 ## Post-Completion
 

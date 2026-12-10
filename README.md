@@ -43,12 +43,15 @@ Everything goes into `output_dir` (default `~/Recordings/mimi`). For a session t
 
 | file | when |
 |---|---|
-| `2026-08-30T14-32-05-thebrowser.aac.partial` | while recording |
-| `2026-08-30T14-32-05-thebrowser.aac` | renamed in place at completion |
-| `2026-08-30T14-32-05-thebrowser.m4a` | remuxed from it at completion; the `.aac` is removed once it exists, and kept instead when the remux fails |
-| `2026-08-30T14-32-05-thebrowser.json` | written at completion |
+| `2026-08-30T14-32-05-thebrowser.json.partial` | the start record: written when the session starts, removed once the recording is complete |
+| `2026-08-30T14-32-05-thebrowser.aac.partial` | the audio while recording; it stays until the sidecar is written |
+| `2026-08-30T14-32-05-thebrowser.m4a.partial` | the remux in progress |
+| `2026-08-30T14-32-05-thebrowser.m4a` | the completed recording |
+| `2026-08-30T14-32-05-thebrowser.aac` | only when the remux fails: the ADTS file is kept as the recording instead of the `.m4a` |
+| `2026-08-30T14-32-05-thebrowser.json.staged` | the sidecar before it gets its name |
+| `2026-08-30T14-32-05-thebrowser.json` | the sidecar; its appearance is what makes the recording complete |
 
-The label comes from the allow-list prefix that matched: lowercased, trailing dot removed, reduced to its last dotted component. `company.thebrowser.` becomes `thebrowser`, `us.zoom.` becomes `zoom`, `com.google.Chrome` becomes `chrome`. A name that is already taken gets a numeric suffix rather than overwriting anything: the in-progress file is created at the moment the name is chosen, so a second recorder walking the same names in the same second is handed the next suffix rather than the file this one is about to write.
+The label comes from the allow-list prefix that matched: lowercased, trailing dot removed, reduced to its last dotted component. `company.thebrowser.` becomes `thebrowser`, `us.zoom.` becomes `zoom`, `com.google.Chrome` becomes `chrome`. A name that is already taken gets a numeric suffix rather than overwriting anything: the start record and the in-progress file are created at the moment the name is chosen, so a second recorder walking the same names in the same second is handed the next suffix rather than the file this one is about to write.
 
 `output_dir` is created `0700` when it does not exist, and recordings and sidecars are created `0600` - a meeting stays readable by the user who recorded it and nobody else. A directory that already exists keeps the mode it was given.
 
@@ -75,6 +78,24 @@ The sidecar:
 `file` names the audio the sidecar describes, `label` is the allow-list label the name was built from, and `on_complete` is the completion hook's delivery state - present only when a hook was configured while the recording completed.
 
 `device_changes` counts the rebuilds that succeeded, `failed_device_changes` the ones that exhausted their retries - a recording whose capture never came back says so, once per outage rather than once per retry. `silent` is the verdict of the silence check, and it means the recording holds no audio at all: every sample of every capture it was built from was an exact zero. The check watches each capture whole rather than only its opening, because devices routinely take seconds to start delivering - a meeting joined a moment after the microphone was grabbed opens on zeros and is a perfectly good recording - and one capture that heard audio is what the session reports, whatever a rebuild before or after it found. Three seconds is the minimum a capture has to have been seen before all-zero counts as silence; below that the verdict is undecided and `silent` is false. The check exists because a capture that turns into digital silence is otherwise invisible: callbacks keep firing, counters stay healthy, and the file is empty. `write_failed` says the writer gave up before the session ended - the file holds everything up to that point and nothing after it.
+
+Two fields appear only when they have something to say. `dropped_blocks` counts the blocks of audio lost because the writer fell behind the capture; a session that lost none has no such field. `recovered` is `true` on a recording that a later start completed for a daemon that died.
+
+## Recovery
+
+A daemon that dies in the middle of a session, or in the middle of completing one, leaves a start record behind. At the next start mimi finds every start record no running recorder holds and completes its session from what is on disk: the audio is remuxed, the sidecar is written, and what is left over is removed. A session that recorded nothing is only cleaned up. A combination of files mimi does not produce is left as it is and named in the log.
+
+Recovery cannot restore what only the dead process knew:
+
+- `ended_at` is the last time the audio file was modified, not the exact end of the meeting.
+- `device_changes` and `failed_device_changes` are 0, `silent` is false and `dropped_blocks` is absent, whatever really happened.
+- `write_failed` is `true`, because nobody saw the file close.
+
+A recovered recording is handed to the completion hook only when a hook was configured both when the session started and when it is recovered.
+
+An `*.aac.partial` without a start record is left alone, and the log names it at every start: nothing proves that no recorder is writing it. Such a file comes from an older version, from a volume without file locks, or from a crash in the instant the name was being claimed. Removing it is your decision. On a volume without file locks (some network shares) sessions are recorded as usual, but they have no start record and cannot be recovered, and the log says so.
+
+A stopping daemon completes the sessions that have already ended before it exits. Whatever a kill cuts short is completed at the next start.
 
 ## Configuration
 
@@ -177,7 +198,7 @@ Grant whatever macOS prompts for on the first recorded session. If no prompt app
 
 ## Logs
 
-Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
+Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks, one line of ring buffer statistics per session - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
 
 ## Development
 
