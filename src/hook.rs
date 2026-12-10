@@ -1518,6 +1518,7 @@ mod tests {
     struct FakeClock {
         base: Instant,
         offset: Arc<Mutex<Duration>>,
+        reads: Arc<AtomicU32>,
     }
 
     impl FakeClock {
@@ -1525,16 +1526,35 @@ mod tests {
             Self {
                 base: Instant::now(),
                 offset: Arc::new(Mutex::new(Duration::ZERO)),
+                reads: Arc::new(AtomicU32::new(0)),
             }
         }
 
         fn now(&self) -> Instant {
-            let Self { base, offset } = self;
+            let Self {
+                base,
+                offset,
+                reads,
+            } = self;
+            reads.fetch_add(1, Ordering::SeqCst);
             *base + *offset.lock().expect("the fake clock")
         }
 
+        fn reads(&self) -> u32 {
+            let Self {
+                base: _,
+                offset: _,
+                reads,
+            } = self;
+            reads.load(Ordering::SeqCst)
+        }
+
         fn advance(&self, by: Duration) {
-            let Self { base: _, offset } = self;
+            let Self {
+                base: _,
+                offset,
+                reads: _,
+            } = self;
             let mut offset = offset.lock().expect("the fake clock");
             *offset += by;
         }
@@ -1856,14 +1876,19 @@ mod tests {
         });
         assert!(!delivered(&sidecar));
 
-        // The hook thread reads the clock for the retry some time after the run, so a single
-        // advance can land before that reading and the retry never comes due.
+        // The retry is dated by a clock read that follows the run: after two more reads that one
+        // is over, and a single advance is enough.
+        let seen = clock.reads();
+        eventually("the hook thread stopped reading the clock", || {
+            clock.reads() >= seen + 2
+        });
+        clock.advance(RETRY_BASE);
         eventually("a delivery mimi could not record was dropped", || {
-            clock.advance(RETRY_BASE);
-            ran.ran().len() >= 2
+            ran.ran().len() == 2
         });
         raised.request();
         thread.join().expect("the hook thread");
+        assert_eq!(ran.ran().len(), 2);
         assert!(
             !delivered(&sidecar),
             "a delivery mimi could not record must not look delivered"
