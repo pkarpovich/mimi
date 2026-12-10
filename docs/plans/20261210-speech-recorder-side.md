@@ -318,11 +318,11 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 9: Verify acceptance criteria
 
-- [ ] verify every property in the Overview against the code and the tests
-- [ ] run `mise run check` and `cargo +1.100.0 clippy --all-targets -- -D warnings`
-- [ ] run the whole test suite 20 times in a row and verify no run fails
-- [ ] verify `git diff --stat <the commit noted in task 1> -- scripts mimi.entitlements .github build.rs` is empty
-- [ ] verify that the tests of `sink`, `hook`, `remux` and `finish` changed only where task 7 says a fixture changes, and that none of their assertions changed
+- [x] verify every property in the Overview against the code and the tests
+- [x] run `mise run check` and `cargo +1.100.0 clippy --all-targets -- -D warnings`
+- [x] run the whole test suite 20 times in a row and verify no run fails
+- [x] verify `git diff --stat <the commit noted in task 1> -- scripts mimi.entitlements .github build.rs` is empty
+- [x] verify that the tests of `sink`, `hook`, `remux` and `finish` changed only where task 7 says a fixture changes, and that none of their assertions changed
 
 ### Task 10: Update documentation
 
