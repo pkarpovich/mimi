@@ -263,6 +263,7 @@ fn start_session(
             path: partial.clone(),
             sample_rate: *sample_rate,
             bit_rate: *bit_rate,
+            tee: None,
         },
         consumer,
         capture.formats(),
@@ -315,6 +316,7 @@ fn finish_session(
         error,
         verdict,
         flow,
+        dropped_frames,
     } = writer.finish();
     let written = match error {
         Some(failure) => {
@@ -336,7 +338,8 @@ fn finish_session(
     } = flow;
     info!(
         "{}: {blocks} blocks, {dropped} dropped, at most {high_water} of {DEFAULT_SLOTS} slots \
-         occupied, the largest block {largest_block} of {DEFAULT_FRAMES_PER_BLOCK} frames",
+         occupied, the largest block {largest_block} of {DEFAULT_FRAMES_PER_BLOCK} frames, \
+         {dropped_frames} frames not handed to speech",
         partial.display()
     );
 

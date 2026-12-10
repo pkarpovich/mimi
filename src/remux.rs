@@ -168,6 +168,7 @@ mod tests {
                 path: path.to_path_buf(),
                 sample_rate: 24_000,
                 bit_rate: 96_000,
+                tee: None,
             },
             consumer,
             formats,
@@ -176,6 +177,7 @@ mod tests {
             error,
             verdict: _,
             flow: _,
+            dropped_frames: _,
         } = writer.finish();
         assert_eq!(error, None, "the test needs a real recording to remux");
     }

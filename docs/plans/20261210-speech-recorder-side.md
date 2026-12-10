@@ -292,15 +292,15 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 7: The tee in the writer
 
-- [ ] add `speech-host` to the dependencies of `mimi`, remove `Clone`, `PartialEq` and `Eq` from the derives of `WriterSettings` (`Tee` is neither `Clone` nor comparable), add `tee: Option<Tee>` to it, and pass `None` at every existing construction, the test fixtures in `src/writer.rs`, `src/sink.rs` and `src/remux.rs` included; those fixtures change in that one field and in the destructuring of `Finished`, and every assertion they make stays as it is
-- [ ] in `write_block`, after a successful `file.write`, offer the block with its position and rate; count frames written and frames the tee dropped; stop offering when the feed is gone
-- [ ] close the tee after `file.close()` as `Whole` or `Failed` with the frames written, and as `Failed` with position 0 when the file could not be created; close it early, once, as `Unsupported`, when `rate_of` refuses the client rate
-- [ ] carry the dropped frame count to `Finished` and add it to the session's flow line
-- [ ] write a writer test with a tee: the blocks taken from the tap carry contiguous positions, the client rate, and the samples the file was given; the ending carries the total
-- [ ] write a writer test that a file that cannot be created closes the tee as `Failed` with position 0
-- [ ] write a writer test that a full tee does not delay the file: with the tap never read, the recording is complete and the dropped count is the frames past the queue
-- [ ] write a writer test that the assertions of `a_clean_run_leaves_the_error_slot_empty_and_the_file_written` hold unchanged with a tee that is read and with a tee nobody reads
-- [ ] run `mise run check` and the per-task gate - must pass before task 8
+- [x] add `speech-host` to the dependencies of `mimi`, remove `Clone`, `PartialEq` and `Eq` from the derives of `WriterSettings` (`Tee` is neither `Clone` nor comparable), add `tee: Option<Tee>` to it, and pass `None` at every existing construction, the test fixtures in `src/writer.rs`, `src/sink.rs` and `src/remux.rs` included; those fixtures change in that one field and in the destructuring of `Finished`, and every assertion they make stays as it is
+- [x] in `write_block`, after a successful `file.write`, offer the block with its position and rate; count frames written and frames the tee dropped; stop offering when the feed is gone
+- [x] close the tee after `file.close()` as `Whole` or `Failed` with the frames written, and as `Failed` with position 0 when the file could not be created; close it early, once, as `Unsupported`, when `rate_of` refuses the client rate
+- [x] carry the dropped frame count to `Finished` and add it to the session's flow line
+- [x] write a writer test with a tee: the blocks taken from the tap carry contiguous positions, the client rate, and the samples the file was given; the ending carries the total
+- [x] write a writer test that a file that cannot be created closes the tee as `Failed` with position 0
+- [x] write a writer test that a full tee does not delay the file: with the tap never read, the recording is complete and the dropped count is the frames past the queue
+- [x] write a writer test that the assertions of `a_clean_run_leaves_the_error_slot_empty_and_the_file_written` hold unchanged with a tee that is read and with a tee nobody reads
+- [x] run `mise run check` and the per-task gate - must pass before task 8
 
 ### Task 8: The switch and the wiring
 

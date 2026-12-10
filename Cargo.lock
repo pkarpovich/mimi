@@ -258,6 +258,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "speech-host",
  "thiserror",
  "toml",
  "tracing",
