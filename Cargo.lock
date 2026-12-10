@@ -258,6 +258,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "speech-host",
  "thiserror",
  "toml",
  "tracing",
@@ -500,6 +501,35 @@ name = "smallvec"
 version = "1.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ed6a63f02c8539c91a8685a86f4099661ba3da017932f6ebbea6de3f0fa7c90"
+
+[[package]]
+name = "speech-host"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "speech-protocol",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
+name = "speech-protocol"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "speech-worker"
+version = "0.0.0"
+dependencies = [
+ "speech-host",
+ "speech-protocol",
+ "thiserror",
+]
 
 [[package]]
 name = "syn"

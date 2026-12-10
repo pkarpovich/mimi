@@ -24,12 +24,28 @@ src/remux.rs            ADTS -> m4a packet copy at completion
 src/sink.rs             Sink trait, local folder, start record and lease, commit order, sidecar JSON
 src/sink/recover.rs     completion of the sessions a dead daemon left, pure recovery decision
 src/finish.rs           the deferred sink: the finisher thread
+src/speech.rs           the live transcript switch: the worker beside the executable, the registry
 src/hook.rs             completion-hook thread: sidecar ledger, shell run, retry
 src/executable.rs       the running binary's identity, and the watch that retires the daemon when it is swapped
 src/service.rs          launchd agent install/uninstall
 src/instance.rs         the advisory single-instance lock
 src/macos/mod.rs        raw Core Audio property helpers                              (unsafe)
 src/macos/audiofile.rs  AudioFile open/create/packet copy for the remux              (unsafe)
+
+crates/speech-protocol/src/lib.rs      record header, limits, lanes, millis
+crates/speech-protocol/src/hello.rs    the hello payload
+crates/speech-protocol/src/records.rs  incremental decoder of the recorder's records
+crates/speech-protocol/src/lines.rs    the worker's lines and their incremental decoder
+crates/speech-worker/src/main.rs       mimi-speech: the inert worker loop and its exit codes
+crates/speech-worker/tests/process.rs  the built worker run as a process
+crates/speech-worker/tests/host.rs     the built worker run through the supervisor
+crates/speech-host/src/tee.rs          the writer's hand-off of written blocks, its ending
+crates/speech-host/src/feed.rs         pure blocks -> records, every hole a gap record
+crates/speech-host/src/ledger.rs       what has been sent to the worker
+crates/speech-host/src/monitor.rs      pure check of the worker's lines against the ledger
+crates/speech-host/src/transcript.rs   <stem>.live.jsonl: lines, outcome, size limit
+crates/speech-host/src/supervisor.rs   one worker: the control, feed and reader threads
+crates/speech-host/src/registry.rs     one running and one retiring supervisor, the bounded close
 ```
 
 ## Unsafe containment
@@ -41,6 +57,56 @@ src/macos/audiofile.rs  AudioFile open/create/packet copy for the remux         
 ```
 
 Consequences worth knowing before reaching for a fourth location: `libc::getuid` is wrapped as `macos::user_id()` so `src/service.rs` stays safe, and `src/capture/ring.rs` is a lock-free SPSC ring written in *safe* Rust over atomic indices with samples held as `AtomicU32` bit patterns, rather than the obvious unsafe implementation.
+
+The crates under `crates/` have no exception at all: each crate root, the integration test included, starts with `#![forbid(unsafe_code)]`, so the compiler is the check there and the grep stays on `src`.
+
+## The speech wire format
+
+Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and answering with lines on stdout. A crash, a hang or a memory leak in an engine then costs the transcript of one meeting and never the recording. So far the worker is inert - it recognizes nothing. The recorder starts it only with `live_transcript` on, and `Mimi.app` does not ship it. The format is version 1 with no promise of stability, and it is defined by bytes and JSON rather than by Rust types, because the engine may turn out to be reachable only from another language.
+
+**The worker is its own package, not a second binary of `mimi`.** `build.rs` embeds the daemon's `Info.plist` into every executable of its package, so a `[[bin]]` there would carry the daemon's bundle identifier and microphone usage strings. Cargo dependencies also belong to a package, so the engine's runtime would enter the recorder's graph.
+
+**The library and the worker are two members, not one with both targets.** The recorder depends on `speech-protocol` through `speech-host`, and the day the engine becomes a dependency of the worker's package it must not become a dependency of the recorder.
+
+**`default-members` is what makes the check cover the crates.** With `members` alone, `cargo test` and `cargo clippy --all-targets` check the root package only, and a member with dead code and a test that does not compile passes both. `mise run check` and CI name no `--workspace`, so a new crate goes into both lists.
+
+**Frames are the only clock.** Both directions count frames of the PCM the recorder sends, from the first frame of the stream, in half-open ranges. Milliseconds on the wire would be a second clock and a rounding rule both sides had to share; `millis` is the one place the two units meet.
+
+**Hello is sent when the rate is known,** which is when the first block of audio exists, so a worker waits for it without a deadline of its own.
+
+**`ready` means hello was accepted, not that an engine is loaded.** A `gap` line only answers a gap record the recorder sent and has to match it exactly; the recorder refuses any other as a protocol violation. A worker that loads slowly therefore holds the audio that arrives meanwhile rather than discarding it, and letting version 1 drop audio means changing the monitor's gap rule first.
+
+**A gap is a boundary.** Lost audio is a record of its own, ranges are contiguous, and nothing is concatenated across the hole: the pending phrases are printed, then the `gap`, and a new run starts at its end.
+
+**Only an end record completes a session.** End of input alone cannot tell a finished meeting from a killed recorder, so only the first is exit 0 with `bye`. A killed recorder is exit 3 when the input stops between records, and exit 2, a truncated stream, when it stops inside one - the likelier cut, since a pcm record is far larger than a pipe takes at once - so exit 2 alone does not prove a protocol bug. Nothing after the end record is looked at: the outcome must not depend on how the pipe cut the bytes into reads, and `bye` must not wait for the recorder to close the pipe.
+
+**Limits live inside the decoders.** A length from the wire is checked before anything is allocated for it, and `Lines` refuses an over-long line as soon as the limit is passed rather than after a newline - a `read_line` followed by a length check has the line in memory by then. The library has no I/O: it takes byte slices and returns at most one record or line per call, and whoever owns a pipe feeds it.
+
+## The recorder side of the live transcript
+
+The rule of the finalization work holds without exception: nothing beside the recorder may take the recorder down or make it wait. A worker that crashes, hangs, floods its output or never starts costs the transcript of one meeting, never a block of the recording, never the start of the next session, and never more than a fixed bound of the exit.
+
+**Everything the recorder does about speech is a library crate, `speech-host`.** Inside `mimi` the parts would have had to appear together with their only caller or fail the dead-code lint. As a library they are built and tested bottom-up, and the recorder's part is the tee in the writer and the wiring in `session`, `speech` and `main`.
+
+**The tee is a bounded channel with `try_send`, and each block carries its position.** The writer offers a block only after `file.write` accepted it, so a position is a count of the frames the file was given, at the client rate of its first block, and the transcript's clock is the recording's. Blocks vary in length after resampling, so a drop counter would give neither end of a hole: `Feed` derives every hole from positions, at the head, in the middle and at the tail. Blocks the capture ring lost never reach the file and are not gaps. `capture::ring` was not reused: it is the real-time ring, two separate tracks in fixed slots. `TEE_SLOTS` counts blocks, and a block is one IOProc callback, measured at 512 frames, not the ring slot's 4096-frame capacity: 512 slots are about 5 s of a meeting.
+
+**The ending is not an item of the queue.** `Tee::close` publishes it in a slot both ends share and then drops the sender, so a full queue cannot lose it, and a sender gone with no ending is a writer thread that died. The writer closes the tee after `file.close()`: closed before it, a file whose close failed would get a transcript that calls itself complete. `WriterSettings` is neither `Clone` nor comparable for the same family of reasons - a second sender would keep the feed waiting after the first was closed.
+
+**Three threads per session: feed, reader and control.** The feed writes the worker's stdin, the reader reads its stdout and writes the transcript, and the control thread owns the child and every deadline. A worker that stops reading fills the pipe, and a thread blocked in `write` sees no deadline, no end and no cancel. A blocked disk holds a thread the same way. So the thread that decides to kill does neither: it never writes to the worker, and between the spawn and the report of the reap it does not touch the disk. The registry frees a place on that report, so a transcript stuck on a dead disk does not take a worker's place. The kill closes both pipes, which ends a blocked write and a blocked read; the `abandoned` flag ends the feed's wait for a block, which a kill does not.
+
+**Progress is the pipe, not the phrases.** A real engine prints nothing during silence, so the stall deadline is a write that does not return. `END_TIMEOUT` also runs once the feed is over without an end record, or a worker that ignores its closed stdin would hang the supervisor.
+
+**A record is entered in the ledger before it is written to the worker, one record at a time.** Entered after the write, a fast worker's answer reaches the reader first and is refused. Entered for several records at once, a worker could acknowledge audio it was never sent. The worker's output is not trusted: `Monitor` checks every line against the ledger before it reaches the transcript, the first violation ends the feed, and `GAPS_MAX` keeps a worker that reads and never answers from growing the ledger without bound.
+
+**The worker stays in the recorder's process group.** It has no descendants, and launchd removes the job's own group when the daemon dies; a group of its own would outlive a killed daemon until it noticed the closed pipe. The price is that a terminal's Ctrl-C signals the worker too, so the open transcript of a foreground run ends as `worker exited`. It is started through `nice`, which execs in place, so the child's pid is the worker's; `nice` reports a program it cannot run as 126 or 127, which is why those two codes read as `worker not started`.
+
+**Workers are spawned one at a time.** On macOS `std` creates a pipe and marks it close-on-exec in a second step, so two spawns at once can hand one child a worker's pipes: that worker never sees end of input, or the transcript gets no `end` line until the child exits. The hook's `sh` goes through the same `spawn_alone`, and so must any other process the daemon starts.
+
+**The session loop never joins anything of speech and never does its I/O.** `Transcripts::begin` is called with capture already running, so it only starts a thread: the transcript is created and the worker spawned on the control thread. `finish_session` does nothing about speech - the writer's close of the tee is the whole signal. Joining the supervisor there would make the next session wait for the worker's goodbye, which is the wait the finalization work removed.
+
+**A new session cancels the old worker, and a third is refused.** Refusing the new session instead would cost a whole meeting its transcript to save the last phrases of the one before. One worker running and one being killed is the bound, so while the retiring one is not reaped the new session gets no transcript.
+
+**The exit drains for a fixed time before it cancels.** Supervisors do not watch the shutdown flag: it goes up right after the last writer closes, so the last transcript of every clean exit would end as `shutdown`. `Supervisors::close` runs after the flag and before the join of the sink, waits `SPEECH_EXIT_DRAIN` for the supervisors to finish on their own, cancels what is left and waits `SPEECH_EXIT_REAP` for the reaps. It never waits for a transcript's disk, so a cancelled transcript can be left without its `end` line.
 
 ## Each buffer is a track; channels live inside it
 
@@ -142,7 +208,7 @@ Recovery is a thread apart from the finisher: on one thread it would need priori
 
 `Writer::finish` stays on the loop. It is one drain and one close on the same disk the loop already needs to create the next session's files, and keeping it there keeps the verdict and the write error synchronous and `Recording` a plain value.
 
-**The exit order** is `run_until_exit` in `main`: the session loop returns, the shutdown flag is raised, then the deferred sink, the recovery thread and the hook are joined in that order. Raising the flag first is what stops a running hook command from holding the process, and stops recovery before its next start record. The first two joins have no time bound: they wait for the endings already queued and for the one session recovery is in.
+**The exit order** is `run_until_exit` in `main`: the session loop returns, the shutdown flag is raised, the live transcripts are closed within their two bounds, then the deferred sink, the recovery thread and the hook are joined in that order. Raising the flag first is what stops a running hook command from holding the process, and stops recovery before its next start record. The first two joins have no time bound: they wait for the endings already queued and for the one session recovery is in.
 
 ## The completion hook delivers from the sidecar, not from memory
 
@@ -203,5 +269,7 @@ The unsafe Core Audio surface cannot be unit tested. The answer is not "no tests
 `hook::run` is driven the same way, with one addition: it takes its clock as an `impl Fn() -> Instant` and its work as a `Runner`, so a test advances a fake clock instead of sleeping a real backoff. What has no pure core is tested against the real thing - `ShellRunner` runs actual sub-second `/bin/sh` commands and proves the group kill through `pgrep`, and the `sink`, `recover` and `remux` tests encode their fixtures through `writer::spawn` because `remux::to_m4a` only succeeds on audio Core Audio can read. The seam between the sink that writes a sidecar and the hook that reads it is covered end to end rather than from both sides separately, so the two cannot drift.
 
 Crash states are built by hand in a temporary directory and handed to `recover`. No test sleeps to prove an order: a test that needs "A did not wait for B" blocks B on a channel the test holds.
+
+The speech library is tested on byte slices, with encodings asserted against golden bytes because a round trip cannot catch an encoder and a decoder that are wrong the same way. The worker's loop is tested over any reader and writer. The integration tests are two, both in `crates/speech-worker/tests`, because Cargo gives the path of a built executable only to an integration test of its own package. `process.rs` covers what the loop cannot reach, exit codes and a closed stdout; it does no pipe I/O on the thread that enforces the deadline and kills and reaps the child on every path. `host.rs` drives the real worker through the real supervisor, so the two halves cannot drift. The rest of `speech-host` is tested on values and against `/bin/sh` fakes with an injected clock, and what the supervisor sends is checked by decoding a fake's stdin with `Records`. The recorder's session tests use a fake `Transcripts` and start no process.
 
 Before calling anything done: `mise run check` (fmt, clippy `-D warnings`, tests) is green, the unsafe grep above passes, and every module file is declared with `mod <name>;` in its parent - an undeclared module is not compiled, and neither are its tests.

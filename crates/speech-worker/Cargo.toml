@@ -1,0 +1,16 @@
+[package]
+name = "speech-worker"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "mimi-speech"
+path = "src/main.rs"
+
+[dependencies]
+speech-protocol = { path = "../speech-protocol" }
+thiserror = "2.0.20"
+
+[dev-dependencies]
+speech-host = { path = "../speech-host" }

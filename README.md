@@ -50,6 +50,7 @@ Everything goes into `output_dir` (default `~/Recordings/mimi`). For a session t
 | `2026-08-30T14-32-05-thebrowser.aac` | only when the remux fails: the ADTS file is kept as the recording instead of the `.m4a` |
 | `2026-08-30T14-32-05-thebrowser.json.staged` | the sidecar before it gets its name |
 | `2026-08-30T14-32-05-thebrowser.json` | the sidecar; its appearance is what makes the recording complete |
+| `2026-08-30T14-32-05-thebrowser.live.jsonl` | only with `live_transcript`: the transcript, growing while the meeting runs; it stays beside the recording |
 
 The label comes from the allow-list prefix that matched: lowercased, trailing dot removed, reduced to its last dotted component. `company.thebrowser.` becomes `thebrowser`, `us.zoom.` becomes `zoom`, `com.google.Chrome` becomes `chrome`. A name that is already taken gets a numeric suffix rather than overwriting anything: the start record and the in-progress file are created at the moment the name is chosen, so a second recorder walking the same names in the same second is handed the next suffix rather than the file this one is about to write.
 
@@ -111,6 +112,7 @@ A stopping daemon completes the sessions that have already ended, and the one in
 | `poll_interval_ms` | integer | `1000` | how often the microphone holders are sampled |
 | `on_complete` | string | unset | a shell command run once for every recording that completes while it is configured; absent means no hook, blank is a startup error |
 | `on_complete_timeout_seconds` | integer | `120` | how long one run of that command may take before its process group is killed |
+| `live_transcript` | boolean | `false` | write `<stem>.live.jsonl` while recording; needs the `mimi-speech` worker beside the executable, which the released app does not carry yet (see Live transcript) |
 
 Print the effective configuration and exit:
 
@@ -146,6 +148,60 @@ Two consequences worth knowing:
 - **Nothing is published retroactively.** Sidecars written before the hook was configured carry no `on_complete` field and are never touched, so turning the hook on does not replay the archive. With `on_complete` unset no `on_complete` field is written at all - though every sidecar carries `file` and `label` either way.
 
 Under launchd the environment is minimal - `PATH` is `/usr/bin:/bin:/usr/sbin:/sbin` - so a command that needs anything else has to name it by absolute path or set it up itself.
+
+## Live transcript
+
+With `live_transcript = true`, mimi hands a copy of the audio it has just written to a worker process, `mimi-speech`, and writes the phrases that come back to `<stem>.live.jsonl`, a file that grows while the meeting runs.
+
+**The worker recognizes nothing yet, and the released app does not carry it.** It is inert: for every second of audio it answers one placeholder phrase per channel, whose text is a count of frames. No speech engine and no model are involved. `Mimi.app` ships without `mimi-speech`, so the switch does something only for a development build, where `cargo build` puts the worker beside `mimi` in `target/` (`cargo run` alone does not promise it). mimi looks for the worker once at startup. With the switch on and no worker there, it logs one warning and records as if the switch were off.
+
+The transcript never costs the recording anything: a worker that crashes, hangs or falls behind costs that meeting's transcript, or a stretch of it, and the audio is written as usual. A dead worker is not restarted within a session.
+
+The file is mode `0600`, one JSON object per line, each line flushed as it is written so a reader can follow it. `kind` says what a line is:
+
+```json
+{"kind":"start","started_at":"2026-08-30T14:32:05+02:00","lanes":["microphone","system"]}
+{"kind":"ready","engine":"inert","rate":24000}
+{"kind":"phrase","lane":"microphone","id":0,"start_ms":0,"end_ms":1000,"text":"24000 frames"}
+{"kind":"phrase","lane":"system","id":1,"start_ms":0,"end_ms":1000,"text":"24000 frames"}
+{"kind":"gap","start_ms":1000,"end_ms":1500}
+{"kind":"end","outcome":"complete"}
+```
+
+| `kind` | fields | meaning |
+|---|---|---|
+| `start` | `started_at`, `lanes` | the first line, written when the file is created, before the worker exists; `started_at` is the session's |
+| `ready` | `engine`, `rate` | the worker answered; `rate` is the rate of the audio it is given, which is what capture delivered first and can differ from the file's `sample_rate`; the times agree with the recording either way |
+| `phrase` | `lane`, `id`, `start_ms`, `end_ms`, `text` | words heard on `microphone` (you) or `system` (everyone else); `id` only ever grows |
+| `gap` | `start_ms`, `end_ms` | a stretch of the recording the worker was never given because it fell behind; the audio file holds it, the transcript does not |
+| `end` | `outcome`, `reason` | the last line: `complete`, or `incomplete` with a reason |
+
+Times are milliseconds from the first frame of the recording.
+
+`complete` means the worker answered for everything it was sent, up to the end of a file that was written and closed without an error, and then exited cleanly. `gap` lines can precede it. Anything else is `incomplete`:
+
+| `reason` | what happened |
+|---|---|
+| `no audio` | the recording holds no audio |
+| `audio lost` | the recording holds audio, but none of it reached the worker |
+| `unsupported rate` | the capture delivered a rate the worker cannot be given: not a whole number, or outside 8000 to 192000 Hz |
+| `recording failed` | the recording itself could not be written or closed |
+| `worker not started` | `mimi-speech` could not be run |
+| `worker exited` | the worker ended, or stopped taking audio, before the transcript was complete |
+| `worker stalled` | one write of audio to the worker did not finish within 10 seconds |
+| `worker broke the protocol` | the worker sent something that does not agree with what it was given, or left too many gaps unanswered |
+| `not ready in time` | no `ready` within 30 seconds of the first audio |
+| `not finished in time` | the worker had not exited 10 seconds after the end of the recording |
+| `shutdown` | the daemon was stopping, and the worker had not finished within 2 seconds |
+| `superseded` | the next session started while this worker was still finishing |
+| `transcript too large` | the file reached 64 MiB; only the `end` line is written past it |
+| `transcript not writable` | a line could not be written, so the `end` line may be missing too |
+
+A finished file whose last line is not `end` was cut short: the daemon died or exited before it could write the line, or the disk refused it. A Ctrl-C in a terminal reaches the worker as well as mimi, so the transcript of a recording that is open at that moment ends as `worker exited`.
+
+Some sessions get no file at all, and the log says why: the file cannot be created (the name is already taken, for one), or the workers of the two sessions before are both still there.
+
+The transcript is not part of the recording. The sidecar does not name it, recovery does not touch it, `on_complete` is not handed it, nothing fsyncs it, and mimi never removes it.
 
 ## Install
 
@@ -198,11 +254,11 @@ Grant whatever macOS prompts for on the first recorded session. If no prompt app
 
 ## Logs
 
-Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks, one line of ring buffer statistics per session, one event for each interrupted session recovery completes or leaves alone, one warning at start that names the `*.aac.partial` files without a start record - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
+Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks, one line of ring buffer statistics per session (with the frames the live transcript missed), one line for the outcome of each live transcript, one event for each interrupted session recovery completes or leaves alone, one warning at start that names the `*.aac.partial` files without a start record - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
 
 ## Development
 
-A Rust toolchain of 1.85 or newer (the crate is edition 2024) and the Xcode command line tools have to be there already; `.mise.toml` carries the tasks, not a toolchain pin.
+A Rust toolchain of 1.88 or newer (edition 2024 with let chains) and the Xcode command line tools have to be there already; `.mise.toml` carries the tasks, not a toolchain pin.
 
 ```sh
 mise run check   # cargo fmt --check, clippy -D warnings, cargo test

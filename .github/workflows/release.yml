@@ -34,7 +34,7 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME#v}"
           crate=$(mise exec -- cargo metadata --no-deps --format-version 1 |
-            python3 -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])')
+            python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "mimi"))')
           if [ "$tag" != "$crate" ]; then
             echo "tag $tag does not match Cargo.toml $crate" >&2
             exit 1

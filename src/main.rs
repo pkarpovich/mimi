@@ -15,6 +15,7 @@ mod remux;
 mod service;
 mod session;
 mod sink;
+mod speech;
 mod writer;
 
 use std::path::PathBuf;
@@ -175,6 +176,7 @@ fn run() -> ExitCode {
         poll_interval_ms,
         on_complete,
         on_complete_timeout_seconds,
+        live_transcript,
     } = config;
 
     let shutdown = Shutdown::new();
@@ -194,6 +196,7 @@ fn run() -> ExitCode {
         eprintln!("mimi: {} could not be looked at", program.display());
         return ExitCode::FAILURE;
     };
+    let mut transcripts = speech::beside(live_transcript, &program);
     let (unwatch, unwatched) = mpsc::channel();
     thread::spawn({
         let shutdown = shutdown.clone();
@@ -267,7 +270,23 @@ fn run() -> ExitCode {
     run_until_exit(
         sink,
         &shutdown,
-        |sink| session::run(settings, devices, &mut capture, sink, incoming, &shutdown),
+        |sink| {
+            session::run(
+                settings,
+                devices,
+                &mut capture,
+                sink,
+                &mut transcripts,
+                incoming,
+                &shutdown,
+            );
+            transcripts
+        },
+        |transcripts| {
+            if let Some(transcripts) = transcripts {
+                transcripts.close();
+            }
+        },
         Deferred::join,
         || {
             if recovery.join().is_err() {
@@ -285,16 +304,18 @@ fn run() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_until_exit<S>(
+fn run_until_exit<S, T>(
     sink: S,
     shutdown: &Shutdown,
-    run: impl FnOnce(&S),
+    run: impl FnOnce(&S) -> T,
+    close_speech: impl FnOnce(T),
     join_sink: impl FnOnce(S),
     join_recovery: impl FnOnce(),
     join_hook: impl FnOnce(),
 ) {
-    run(&sink);
+    let speech = run(&sink);
     shutdown.request();
+    close_speech(speech);
     join_sink(sink);
     join_recovery();
     join_hook();
@@ -360,6 +381,7 @@ mod tests {
             "sink",
             &shutdown,
             |_| note("run"),
+            |()| note("speech"),
             note,
             || note("recovery"),
             || note("hook"),
@@ -369,6 +391,7 @@ mod tests {
             *log.borrow(),
             [
                 ("run", false),
+                ("speech", true),
                 ("sink", true),
                 ("recovery", true),
                 ("hook", true),
