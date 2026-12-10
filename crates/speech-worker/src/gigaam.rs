@@ -111,10 +111,10 @@ impl<A: Acoustics> Lane<A> {
         let Held { first, last, text } = held;
         let Some((start, end)) = self.placer.place(first, last) else {
             *unplaced += 1;
-            eprintln!(
-                "mimi-speech: no room on lane {} for the token frames {first} to {last}",
+            crate::report(format_args!(
+                "no room on lane {} for the token frames {first} to {last}",
                 self.number
-            );
+            ));
             return;
         };
         units.push(Unit {
@@ -648,9 +648,15 @@ mod tests {
     fn an_engine_that_was_not_started_takes_nothing() {
         let mut engine = GigaAm::new(Scripted::default(), vocabulary());
 
-        assert!(engine.pcm(1, &[0.0]).is_err());
-        assert!(engine.flush().is_err());
-        assert!(engine.reset(1).is_err());
+        let Err(EngineError::NotStarted) = engine.pcm(1, &[0.0]) else {
+            panic!("audio was taken before the start");
+        };
+        let Err(EngineError::NotStarted) = engine.flush() else {
+            panic!("a flush passed before the start");
+        };
+        let Err(EngineError::NotStarted) = engine.reset(1) else {
+            panic!("a reset passed before the start");
+        };
         assert_eq!(engine.name(), "gigaam-v4");
     }
 }

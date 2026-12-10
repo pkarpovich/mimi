@@ -34,7 +34,10 @@ impl WorkerError {
             WorkerError::Record(_)
             | WorkerError::BeforeHello
             | WorkerError::Protocol(_)
-            | WorkerError::Position { .. }
+            | WorkerError::Position {
+                expected: _,
+                found: _,
+            }
             | WorkerError::Engine(_) => 2,
             WorkerError::RecorderGone | WorkerError::Input(_) => 3,
             WorkerError::ReaderGone(_) => 4,
@@ -81,8 +84,11 @@ pub fn read(mut input: impl Read, sender: Sender<Input>) {
                         weight = cost(*frames, rate);
                     }
                 }
-                Record::Gap { .. } => {}
-                Record::End { .. } => last = true,
+                Record::Gap {
+                    position: _,
+                    frames: _,
+                } => {}
+                Record::End { position: _ } => last = true,
             }
             if sender.push(Ok(record), weight).is_err() || last {
                 return;
@@ -351,8 +357,19 @@ mod tests {
         let (outcome, found) = work(input);
         for line in found {
             match line {
-                Line::Bye { .. } => panic!("a refused stream got a bye"),
-                Line::Ready { .. } | Line::Phrase { .. } | Line::Gap { .. } => {}
+                Line::Bye { position: _ } => panic!("a refused stream got a bye"),
+                Line::Ready {
+                    protocol: _,
+                    engine: _,
+                }
+                | Line::Phrase {
+                    lane: _,
+                    id: _,
+                    start: _,
+                    end: _,
+                    text: _,
+                }
+                | Line::Gap { start: _, end: _ } => {}
             }
         }
         let error = outcome.unwrap_err();
@@ -735,6 +752,7 @@ mod tests {
     #[derive(Default)]
     struct Scripted {
         calls: Vec<Call>,
+        start_fails: bool,
         pcm_fails: bool,
         reset_fails: bool,
     }
@@ -746,6 +764,9 @@ mod tests {
 
         fn start(&mut self, _: Rate, _: Lanes) -> Result<(), EngineError> {
             self.calls.push(Call::Start);
+            if self.start_fails {
+                return Err(EngineError::Failed("start".to_owned()));
+            }
             Ok(())
         }
 
@@ -774,6 +795,37 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn an_engine_that_fails_to_start_is_never_ready() {
+        let mut engine = Scripted {
+            start_fails: true,
+            ..Scripted::default()
+        };
+        let mut output = Vec::new();
+
+        let error = run_with(io::Cursor::new(hello()), &mut output, &mut engine)
+            .expect_err("a failed start");
+
+        assert_eq!(error.to_string(), "the engine failed: start");
+        assert_eq!(error.exit_code(), 2);
+        assert_eq!(lines(&output), []);
+    }
+
+    #[test]
+    fn the_reader_stops_at_the_audio_the_backlog_holds() {
+        let mut input = hello();
+        for index in 0..20_u32 {
+            input.extend(pcm(u64::from(index * RATE / 100), RATE / 100));
+        }
+        let (sender, receiver) = backlog(100);
+        let reader = thread::spawn(move || read(io::Cursor::new(input), sender));
+
+        assert!(receiver.sender_waits_before_it_ends());
+
+        drop(receiver);
+        reader.join().unwrap();
     }
 
     fn scripted_ready() -> Line {

@@ -2,8 +2,7 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fmt::Display;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::thread;
@@ -14,6 +13,7 @@ use speech_worker::engine::Engine;
 use speech_worker::gigaam::GigaAm;
 use speech_worker::inert::Inert;
 use speech_worker::model::Model;
+use speech_worker::report;
 use speech_worker::worker::{Input, read, serve};
 
 const EXIT_USAGE: u8 = 64;
@@ -56,9 +56,4 @@ fn answer(receiver: Receiver<Input>, engine: &mut impl Engine) -> ExitCode {
     };
     report(&error);
     ExitCode::from(error.exit_code())
-}
-
-fn report(message: impl Display) {
-    // `eprintln!` panics on a closed stderr, which a dead recorder leaves behind.
-    let _ = writeln!(io::stderr(), "mimi-speech: {message}");
 }

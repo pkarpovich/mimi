@@ -75,7 +75,7 @@ The crates under `crates/` have no exception at all: each crate root, the integr
 
 ## The speech wire format
 
-Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and answering with lines on stdout. A crash, a hang or a memory leak in an engine then costs the transcript of one meeting and never the recording. The recorder starts it only with `live_transcript` on and always with `--model <dir>`, and `Mimi.app` ships it. Without arguments its engine is the inert one, which recognizes nothing and keeps the protocol and supervisor tests independent of any model. The format is version 1 with no promise of stability, and it is defined by bytes and JSON rather than by Rust types, so that an engine written in another language can speak it.
+Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and answering with lines on stdout. A crash, a hang or a memory leak in an engine then costs the transcript of one meeting and never the recording. The recorder starts it only with `live_transcript` on and always with `--model <dir>`, and `Mimi.app` ships it. Without arguments its engine is the inert one, which recognizes nothing and keeps the protocol and supervisor tests independent of any model. The format is version 1 with no promise of stability, and it is defined by bytes and JSON rather than by Rust types, so that an engine written in another language can speak it. Any other argument of `mimi-speech` is a usage line on stderr and exit 64.
 
 **The worker is its own package, not a second binary of `mimi`.** `build.rs` embeds the daemon's `Info.plist` into every executable of its package, so a `[[bin]]` there would carry the daemon's bundle identifier and microphone usage strings. Cargo dependencies also belong to a package, so the engine's runtime would enter the recorder's graph.
 
@@ -97,7 +97,7 @@ Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and 
 
 ## The speech engine
 
-GigaAM-v4 RNN-T in streaming mode, on the CPU through ONNX Runtime. The model is a directory that `scripts/speech-model.fish` builds on the user's machine: the worker checks it, mimi never downloads it, and every `ModelError` is exit 5, which the transcript reports as `no model`.
+GigaAM-v4 RNN-T in streaming mode, on the CPU through ONNX Runtime. The model is a directory that `scripts/speech-model.fish` builds on the user's machine: the worker checks it, mimi never downloads it, and every `ModelError` is exit 5, which the transcript reports as `no model`. An `EngineError` after `ready` (a failed run, an output of another shape) is exit 2, the same code as a truncated stream, and the transcript reports it as `worker exited`.
 
 **The mel is computed outside the graphs.** The graphs take log-mel features, so `mel.rs` has to be the featurizer the model was trained with: a golden file made by torchaudio holds it to 2e-3. It is a direct transform over precomputed tables, with no FFT dependency.
 
@@ -109,13 +109,15 @@ GigaAM-v4 RNN-T in streaming mode, on the CPU through ONNX Runtime. The model is
 
 **The device policy is set to the CPU on every session.** The builder of `ort` sets `MaxEfficiency` by itself and no error says so. Measured before the engine was written, without the call: 7.5 s to load instead of 3.2 s, 6.4 times real time per lane instead of 9.4, a peak of 1.26 GB instead of 1.10 GB. Every session goes through `model::session`.
 
+**The telemetry of ONNX Runtime is off, and the README promises it.** The one environment of the process is `model::environment()`, built with `with_telemetry(false)`, so no code builds another.
+
 **No LTO while `ort` is at `=2.0.0-rc.15`.** pykeio/ort#681 reports that the release link fails under LTO on macOS. It was not reproduced here.
 
 **A word waits for the next one.** `words.rs` releases what stands before the last piece that starts a word, and everything when a packet brings no token. Measured as a replay of the parity clip's tokens: a piece was held 0.64 s in the median and 1.28 s at the 95th percentile. That is not a bound: while each packet brings only continuation pieces the hold goes on, and the limit of 64 pieces acts only when no held piece starts a word.
 
 **Only the host makes gaps.** The monitor refuses a `gap` line the host did not ask for, so a worker that falls behind never drops audio: the backlog blocks at 10 s of audio, the feed's write stops, the tee fills and the host writes the gap record.
 
-**A test never needs the model directory.** The real runtime is tested on `echo.onnx`, the loops on scripted scorers and acoustics. What only the real model can prove is `mise run speech-parity`, which is not part of `mise run check` and fails when the model is absent. Run it after any change to the engine.
+**A test never needs the model directory.** The real runtime is tested on `echo.onnx`, the loops on scripted scorers and acoustics. What only the real model can prove is `mise run speech-parity`, which is not part of `mise run check` and fails when the model is absent. Run it after any change to the engine. `mise run speech-parity -- --worker <path>` also runs that `mimi-speech` on the clip through the wire format, which is how a bundled and signed worker is checked.
 
 The three files in `crates/speech-worker/tests/data` come from one command, which gave the committed bytes when it was run:
 

@@ -882,6 +882,37 @@ mod tests {
         assert_eq!(error, ModelError::NoDirectory(missing));
     }
 
+    #[test]
+    fn a_file_that_is_not_a_graph_is_refused() {
+        let directory = Directory::new();
+        directory.write(&sound());
+
+        let error = Model::open(&directory.0).expect_err("not a graph");
+
+        let ModelError::Session { path, message: _ } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(path, directory.0.join(FRONTEND));
+    }
+
+    #[test]
+    fn a_graph_with_other_ports_is_refused() {
+        let echo = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/echo.onnx");
+        let bytes = fs::metadata(&echo).expect("the echo graph").len();
+        let mut manifest = sound();
+        manifest["files"][FRONTEND]["bytes"] = json!(bytes);
+        let directory = Directory::new();
+        directory.write(&manifest);
+        fs::copy(&echo, directory.0.join(FRONTEND)).expect("a copy");
+
+        let error = Model::open(&directory.0).expect_err("other ports");
+
+        let ModelError::Graph { file, source: _ } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(file, FRONTEND);
+    }
+
     fn expected() -> Vec<Port> {
         vec![float("features", &[1, 64, DYNAMIC]), int("position", &[1])]
     }

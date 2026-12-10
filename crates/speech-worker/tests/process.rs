@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -67,7 +69,7 @@ fn work(input: Vec<u8>, dropped: Dropped) -> Outcome {
     run(&[], input, dropped)
 }
 
-fn run(arguments: &[&str], input: Vec<u8>, dropped: Dropped) -> Outcome {
+fn spawn(arguments: &[&str]) -> Worker {
     let guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
     let child = Command::new(env!("CARGO_BIN_EXE_mimi-speech"))
         .args(arguments)
@@ -77,7 +79,11 @@ fn run(arguments: &[&str], input: Vec<u8>, dropped: Dropped) -> Outcome {
         .spawn()
         .unwrap();
     drop(guard);
-    let mut worker = Worker(child);
+    Worker(child)
+}
+
+fn run(arguments: &[&str], input: Vec<u8>, dropped: Dropped) -> Outcome {
+    let mut worker = spawn(arguments);
     let Worker(child) = &mut worker;
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
@@ -280,6 +286,80 @@ fn a_missing_model_exits_5_without_a_line() {
         stderr,
         "mimi-speech: no model directory at /nonexistent/mimi-model\n"
     );
+}
+
+#[test]
+fn a_refused_record_ends_the_worker_while_stdin_is_open() {
+    let mut worker = spawn(&[]);
+    let Worker(child) = &mut worker;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let mut input = hello();
+    input.extend(pcm(0, 10));
+    input.extend(pcm(11, 10));
+    stdin.write_all(&input).unwrap();
+
+    let status = worker.wait();
+
+    assert_eq!(status.code(), Some(2));
+    assert_eq!(lines(&stdout.join().unwrap()), [ready()]);
+    assert!(!stderr.join().unwrap().is_empty());
+    drop(stdin);
+}
+
+struct ModelDir(PathBuf);
+
+impl Drop for ModelDir {
+    fn drop(&mut self) {
+        let Self(path) = self;
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
+#[test]
+fn audio_is_taken_off_the_pipe_while_the_model_loads() {
+    let dir =
+        ModelDir(std::env::temp_dir().join(format!("mimi-speech-load-{}", std::process::id())));
+    let ModelDir(path) = &dir;
+    fs::create_dir(path).unwrap();
+    let manifest = path.join("manifest.json");
+    let guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    assert!(
+        Command::new("mkfifo")
+            .arg(&manifest)
+            .status()
+            .unwrap()
+            .success()
+    );
+    drop(guard);
+    let mut worker = spawn(&["--model", path.to_str().unwrap()]);
+    let Worker(child) = &mut worker;
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = drain(child.stdout.take().unwrap());
+    let stderr = drain(child.stderr.take().unwrap());
+    let mut input = hello();
+    for index in 0..4 {
+        input.extend(pcm(index * 50_000, 50_000));
+    }
+    let (sender, written) = mpsc::channel();
+    thread::spawn(move || {
+        stdin.write_all(&input).unwrap();
+        sender.send(stdin).unwrap();
+    });
+
+    let stdin = written
+        .recv_timeout(DEADLINE)
+        .expect("the worker does not read while it loads");
+    // Opening a FIFO waits for the other end, which a dead worker never provides.
+    let release = thread::spawn(move || fs::write(manifest, "not a manifest"));
+    let status = worker.wait();
+
+    assert_eq!(status.code(), Some(i32::from(EXIT_NO_MODEL)));
+    release.join().unwrap().unwrap();
+    assert_eq!(stdout.join().unwrap(), b"");
+    assert!(!stderr.join().unwrap().is_empty());
+    drop(stdin);
 }
 
 #[test]

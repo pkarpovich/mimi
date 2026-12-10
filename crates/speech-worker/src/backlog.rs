@@ -100,6 +100,24 @@ impl<T> Receiver<T> {
     }
 }
 
+#[cfg(test)]
+impl<T> Receiver<T> {
+    /// Answers whether the sender blocked on a full queue before it was dropped.
+    pub(crate) fn sender_waits_before_it_ends(&self) -> bool {
+        loop {
+            let state = self.shared.lock();
+            if state.sender_waits {
+                return true;
+            }
+            if state.sender_gone {
+                return false;
+            }
+            drop(state);
+            std::thread::yield_now();
+        }
+    }
+}
+
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         self.shared.lock().receiver_gone = true;
