@@ -91,10 +91,10 @@
 
 ### Task 5: the greedy decoder
 
-- [ ] `src/greedy.rs`: `pub struct Hidden { pub h: Vec<f32>, pub c: Vec<f32> }` (320 values each), `pub struct Prediction { pub dec: Vec<f32>, pub hidden: Hidden }`, `pub struct Encoded { pub data: Vec<f32>, pub width: usize, pub valid: usize }`
-- [ ] `pub trait Scorer { fn predict(&mut self, label: i64, state: &Hidden) -> Result<Prediction, EngineError>; fn best(&mut self, frame: &[f32], prediction: &Prediction) -> Result<usize, EngineError>; }`, `pub struct Decoder`, `pub struct Token { pub id: u32, pub frame: u64 }`, `pub fn decode(&mut self, scorer: &mut impl Scorer, encoded: &Encoded) -> Result<Vec<Token>, EngineError>`, exactly as in "The greedy loop"
-- [ ] tests with a scripted scorer: a blank moves to the next frame and keeps the prediction (count the `predict` calls). A token stays on its frame. Ten tokens on one frame move to the next frame. The first `predict` gets the blank label and a zero state. The committed state changes only after a token. A prediction made at the end of one packet is used by the next packet without a new `predict`. Token frames continue over packets by the valid lengths
-- [ ] run the gate
+- [x] `src/greedy.rs`: `pub struct Hidden { pub h: Vec<f32>, pub c: Vec<f32> }` (320 values each), `pub struct Prediction { pub dec: Vec<f32>, pub hidden: Hidden }`, `pub struct Encoded { pub data: Vec<f32>, pub width: usize, pub valid: usize }`
+- [x] `pub trait Scorer { fn predict(&mut self, label: i64, state: &Hidden) -> Result<Prediction, EngineError>; fn best(&mut self, frame: &[f32], prediction: &Prediction) -> Result<usize, EngineError>; }`, `pub struct Decoder`, `pub struct Token { pub id: u32, pub frame: u64 }`, `pub fn decode(&mut self, scorer: &mut impl Scorer, encoded: &Encoded) -> Result<Vec<Token>, EngineError>`, exactly as in "The greedy loop"
+- [x] tests with a scripted scorer: a blank moves to the next frame and keeps the prediction (count the `predict` calls). A token stays on its frame. Ten tokens on one frame move to the next frame. The first `predict` gets the blank label and a zero state. The committed state changes only after a token. A prediction made at the end of one packet is used by the next packet without a new `predict`. Token frames continue over packets by the valid lengths
+- [x] run the gate
 
 ### Task 6: words
 
