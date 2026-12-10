@@ -23,7 +23,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::capture::{
-    Block, Consumer, Drained, Formats, SILENCE_WINDOW, Silence, Verdict, settled,
+    Block, Consumer, Drained, Flow, Formats, SILENCE_WINDOW, Silence, Verdict, settled,
 };
 
 /// CHANNELS is how many channels a recording carries: the microphone left, everyone else right.
@@ -97,17 +97,18 @@ pub enum Written {
     Failed,
 }
 
-/// Finished is what the writer thread leaves behind: the failure it hit and its silence verdict.
+/// Finished is what the writer thread leaves behind: its failure, silence verdict and ring flow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
     pub error: Option<WriterError>,
     pub verdict: Verdict,
+    pub flow: Flow,
 }
 
 /// Writer is the run loop's handle on the thread that owns the open file.
 pub struct Writer {
     stop: Sender<()>,
-    thread: JoinHandle<Verdict>,
+    thread: JoinHandle<(Verdict, Flow)>,
     errors: Errors,
 }
 
@@ -120,16 +121,17 @@ impl Writer {
             errors,
         } = self;
         drop(stop);
-        let verdict = match thread.join() {
-            Ok(verdict) => verdict,
+        let (verdict, flow) = match thread.join() {
+            Ok(stopped) => stopped,
             Err(_) => {
                 errors.set(WriterError::Panicked);
-                Verdict::Undecided
+                (Verdict::Undecided, Flow::default())
             }
         };
         Finished {
             error: errors.take(),
             verdict,
+            flow,
         }
     }
 }
@@ -159,7 +161,7 @@ fn run(
     formats: Formats,
     errors: Errors,
     stopping: Receiver<()>,
-) -> Verdict {
+) -> (Verdict, Flow) {
     let WriterSettings {
         path,
         sample_rate,
@@ -169,7 +171,7 @@ fn run(
         Ok(file) => file,
         Err(error) => {
             errors.set(error);
-            return Verdict::Undecided;
+            return (Verdict::Undecided, consumer.flow());
         }
     };
 
@@ -211,7 +213,7 @@ fn run(
     if let Err(error) = file.close() {
         errors.set(error);
     }
-    verdict
+    (verdict, consumer.flow())
 }
 
 /// Encoding is what the writer thread carries from one block to the next.
@@ -834,8 +836,21 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow,
+        } = writer.finish();
         assert_eq!(error, None);
+        assert_eq!(
+            flow,
+            Flow {
+                blocks: 8,
+                dropped: 0,
+                high_water: 8,
+                largest_block: 2048,
+            }
+        );
         assert_eq!(
             verdict,
             Verdict::AudioPresent,
@@ -876,7 +891,11 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+        } = writer.finish();
         assert_eq!(error, None);
         assert_eq!(verdict, Verdict::Silent);
     }
@@ -916,7 +935,11 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+        } = writer.finish();
         assert_eq!(error, None);
         assert_eq!(
             verdict,
@@ -961,7 +984,11 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+        } = writer.finish();
         assert_eq!(error, None);
         assert_eq!(
             verdict,
@@ -1006,7 +1033,11 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+        } = writer.finish();
         assert_eq!(error, None);
         assert_eq!(
             verdict,
@@ -1053,7 +1084,11 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+        } = writer.finish();
         assert_eq!(
             error, None,
             "a rate change must be resampled, not re-applied to the open file"
@@ -1086,7 +1121,11 @@ mod tests {
             consumer,
             Formats::new(),
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+        } = writer.finish();
         assert_eq!(verdict, Verdict::Undecided);
         let error = error.expect("an unwritable path is reported");
         match error {

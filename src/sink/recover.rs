@@ -207,6 +207,7 @@ impl LocalFolder {
             failed_device_changes: 0,
             verdict: Verdict::Undecided,
             written: Written::Failed,
+            dropped_blocks: 0,
             origin: Origin::Recovery,
         };
         match self.complete(&recording, lease, step, hook) {
@@ -596,6 +597,7 @@ mod tests {
         assert_eq!(sidecar["write_failed"], true);
         assert_eq!(sidecar["silent"], false);
         assert_eq!(sidecar["device_changes"], 0);
+        assert_eq!(sidecar.get("dropped_blocks"), None);
         assert_eq!(sidecar["label"], "zoom");
         assert_eq!(
             sidecar["ended_at"],

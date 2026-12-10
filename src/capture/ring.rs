@@ -31,6 +31,15 @@ pub struct Drained<'a> {
     pub dropped: u64,
 }
 
+/// Flow is what has gone through the ring so far and how close it came to overflowing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flow {
+    pub blocks: u64,
+    pub dropped: u64,
+    pub high_water: usize,
+    pub largest_block: usize,
+}
+
 /// ring builds the fixed-capacity hand-off from the IOProc to the writer thread.
 pub fn ring(slots: usize, frames_per_block: usize) -> (Producer, Consumer) {
     let slots = slots.max(1);
@@ -46,6 +55,8 @@ pub fn ring(slots: usize, frames_per_block: usize) -> (Producer, Consumer) {
         write: AtomicUsize::new(0),
         read: AtomicUsize::new(0),
         dropped: AtomicU64::new(0),
+        high_water: AtomicUsize::new(0),
+        largest_block: AtomicUsize::new(0),
     });
 
     let mut blocks = Vec::with_capacity(slots);
@@ -62,6 +73,7 @@ pub fn ring(slots: usize, frames_per_block: usize) -> (Producer, Consumer) {
         shared: Arc::clone(&shared),
         blocks,
         filled: 0,
+        drained: 0,
         dropped: 0,
     };
     (Producer(shared), consumer)
@@ -82,6 +94,7 @@ impl Producer {
             generation,
         } = block;
 
+        shared.largest_block.fetch_max(frames, Ordering::Relaxed);
         if microphone.len() > shared.frames_per_block || system.len() > shared.frames_per_block {
             shared.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -103,6 +116,9 @@ impl Producer {
         slot.host_time.store(host_time, Ordering::Relaxed);
         slot.generation.store(generation, Ordering::Relaxed);
         shared.write.store(write + 1, Ordering::Release);
+        shared
+            .high_water
+            .fetch_max(write + 1 - read, Ordering::Relaxed);
     }
 
     pub fn frames_per_block(&self) -> usize {
@@ -116,6 +132,7 @@ pub struct Consumer {
     shared: Arc<Shared>,
     blocks: Vec<Block>,
     filled: usize,
+    drained: u64,
     dropped: u64,
 }
 
@@ -156,6 +173,7 @@ impl Consumer {
             index += 1;
         }
         self.shared.read.store(write, Ordering::Release);
+        self.drained += self.filled as u64;
 
         let dropped = self.shared.dropped.load(Ordering::Relaxed);
         let since = dropped - self.dropped;
@@ -163,6 +181,15 @@ impl Consumer {
         Drained {
             blocks: &self.blocks[..self.filled],
             dropped: since,
+        }
+    }
+
+    pub fn flow(&self) -> Flow {
+        Flow {
+            blocks: self.drained,
+            dropped: self.shared.dropped.load(Ordering::Relaxed),
+            high_water: self.shared.high_water.load(Ordering::Relaxed),
+            largest_block: self.shared.largest_block.load(Ordering::Relaxed),
         }
     }
 }
@@ -173,6 +200,8 @@ struct Shared {
     write: AtomicUsize,
     read: AtomicUsize,
     dropped: AtomicU64,
+    high_water: AtomicUsize,
+    largest_block: AtomicUsize,
 }
 
 struct Slot {
@@ -409,6 +438,81 @@ mod tests {
         }
         pushing.join().expect("the producer thread");
         assert_eq!(seen + dropped, BLOCKS);
+    }
+
+    #[test]
+    fn the_high_water_mark_is_the_most_slots_ever_occupied() {
+        let (producer, mut consumer) = ring(4, 8);
+        for round in 0..3 {
+            producer.push(block(round));
+        }
+        assert_eq!(consumer.flow().high_water, 3);
+
+        consumer.drain();
+        assert_eq!(consumer.flow().high_water, 3, "a drain does not lower it");
+
+        producer.push(block(3));
+        assert_eq!(consumer.flow().high_water, 3);
+
+        for round in 4..10 {
+            producer.push(block(round));
+        }
+        assert_eq!(consumer.flow().high_water, 4);
+    }
+
+    #[test]
+    fn the_largest_block_counts_even_one_too_long_for_a_slot() {
+        let (producer, mut consumer) = ring(4, 8);
+        let samples = [0.5; 9];
+        for frames in [6, 3] {
+            producer.push(BlockRef {
+                microphone: &[],
+                system: &samples[..frames],
+                frames,
+                host_time: 0,
+                generation: 0,
+            });
+        }
+        assert_eq!(consumer.flow().largest_block, 6);
+
+        consumer.drain();
+        assert_eq!(
+            consumer.flow().largest_block,
+            6,
+            "a drain does not lower it"
+        );
+
+        producer.push(BlockRef {
+            microphone: &[],
+            system: &samples,
+            frames: 9,
+            host_time: 0,
+            generation: 0,
+        });
+        assert_eq!(consumer.flow().largest_block, 9);
+    }
+
+    #[test]
+    fn the_totals_add_up_over_several_drains() {
+        let (producer, mut consumer) = ring(2, 8);
+        for round in 0..3 {
+            for push in 0..4 {
+                producer.push(block(round * 4 + push));
+            }
+            let Drained { blocks, dropped } = consumer.drain();
+            assert_eq!(blocks.len(), 2);
+            assert_eq!(dropped, 2);
+        }
+        let Flow {
+            blocks,
+            dropped,
+            high_water,
+            largest_block,
+        } = consumer.flow();
+        assert_eq!(blocks, 6);
+        assert_eq!(dropped, 6);
+        assert_eq!(high_water, 2);
+        assert_eq!(largest_block, 2);
     }
 
     #[test]

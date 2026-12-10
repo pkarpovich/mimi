@@ -343,15 +343,15 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 7: Flow statistics
 
-- [ ] in `src/capture/ring.rs` add the two maxima to the shared state, update them in `push`, and expose them and the running totals of blocks and dropped blocks to the consumer side
-- [ ] in `src/writer.rs` read the totals and the maxima from the consumer when the thread stops and return them in `Finished`
-- [ ] in `src/session/mod.rs` log the one line per session; add `dropped_blocks` to `Recording` and fill it
-- [ ] in `src/sink.rs` serialize `dropped_blocks` only when it is greater than 0; a recovered recording reports 0
-- [ ] write ring tests: the high-water mark after pushes and drains, the largest block, both unchanged by a drain
-- [ ] write a ring test, with direct `push` and `drain` calls, that the total of dropped blocks adds up over several drains
-- [ ] write a writer test that `Finished` carries the consumer's totals for a session with no drops
-- [ ] write sink tests: a sidecar with drops carries the field, one without is unchanged
-- [ ] run `mise run check` and the per-task gate - must pass before task 8
+- [x] in `src/capture/ring.rs` add the two maxima to the shared state, update them in `push`, and expose them and the running totals of blocks and dropped blocks to the consumer side
+- [x] in `src/writer.rs` read the totals and the maxima from the consumer when the thread stops and return them in `Finished`
+- [x] in `src/session/mod.rs` log the one line per session; add `dropped_blocks` to `Recording` and fill it
+- [x] in `src/sink.rs` serialize `dropped_blocks` only when it is greater than 0; a recovered recording reports 0
+- [x] write ring tests: the high-water mark after pushes and drains, the largest block, both unchanged by a drain
+- [x] write a ring test, with direct `push` and `drain` calls, that the total of dropped blocks adds up over several drains
+- [x] write a writer test that `Finished` carries the consumer's totals for a session with no drops
+- [x] write sink tests: a sidecar with drops carries the field, one without is unchanged
+- [x] run `mise run check` and the per-task gate - must pass before task 8
 
 ### Task 8: Verify acceptance criteria
 

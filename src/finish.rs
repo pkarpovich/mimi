@@ -128,6 +128,7 @@ mod tests {
             failed_device_changes: 0,
             verdict: Verdict::Undecided,
             written: Written::Whole,
+            dropped_blocks: 0,
             origin: Origin::Session,
         }
     }

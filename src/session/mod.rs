@@ -16,7 +16,7 @@ use tracing::{error, info, warn};
 
 use crate::activity::{ActivityEvent, BundleId, Devices};
 use crate::capture::{
-    self, Capture, CaptureError, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Rebuilds, Verdict,
+    self, Capture, CaptureError, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Flow, Rebuilds, Verdict,
 };
 use crate::config::BundlePrefix;
 use crate::sink::{self, CompletionHook, Lease, Origin, Recording, Sink, StartRecord};
@@ -307,7 +307,11 @@ fn finish_session(
 
     capture.stop();
     let Rebuilds { succeeded, failed } = capture.rebuilds();
-    let Finished { error, verdict } = writer.finish();
+    let Finished {
+        error,
+        verdict,
+        flow,
+    } = writer.finish();
     let written = match error {
         Some(failure) => {
             error!("writing {} failed: {failure}", partial.display());
@@ -320,6 +324,17 @@ fn finish_session(
         Verdict::Undecided => info!("{} was too short to judge for silence", partial.display()),
         Verdict::Silent => warn!("{} is digital silence", partial.display()),
     }
+    let Flow {
+        blocks,
+        dropped,
+        high_water,
+        largest_block,
+    } = flow;
+    info!(
+        "{}: {blocks} blocks, {dropped} dropped, at most {high_water} of {DEFAULT_SLOTS} slots \
+         occupied, the largest block {largest_block} of {DEFAULT_FRAMES_PER_BLOCK} frames",
+        partial.display()
+    );
 
     let recording = Recording {
         partial,
@@ -333,6 +348,7 @@ fn finish_session(
         failed_device_changes: failed,
         verdict,
         written,
+        dropped_blocks: dropped,
         origin: Origin::Session,
     };
     let Err(failure) = sink.accept(recording, lease) else {
@@ -397,7 +413,7 @@ mod tests {
     use crate::activity::{
         ActivitySource, AudioProcess, DeviceSource, DeviceUid, InputState, OutputState,
     };
-    use crate::capture::{CaptureError, Formats, Producer, TrackKind};
+    use crate::capture::{BlockRef, CaptureError, Formats, Producer, TrackKind};
     use crate::finish::Deferred;
     use crate::sink::SinkError;
 
@@ -435,6 +451,13 @@ mod tests {
         failure: Option<(CaptureError, usize)>,
         start_failure: Option<(CaptureError, usize)>,
         attempts: Arc<AtomicUsize>,
+        overrun: Overrun,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Overrun {
+        None,
+        OneBlock,
     }
 
     impl FakeCapture {
@@ -447,6 +470,7 @@ mod tests {
                 failure: failure.map(|failure| (failure, usize::MAX)),
                 start_failure: None,
                 attempts: Arc::new(AtomicUsize::new(0)),
+                overrun: Overrun::None,
             }
         }
 
@@ -489,7 +513,20 @@ mod tests {
     }
 
     impl Capture for FakeCapture {
-        fn start(&mut self, _devices: &Devices, _producer: Producer) -> Result<(), CaptureError> {
+        fn start(&mut self, _devices: &Devices, producer: Producer) -> Result<(), CaptureError> {
+            match self.overrun {
+                Overrun::None => {}
+                Overrun::OneBlock => {
+                    let samples = vec![0.0; DEFAULT_FRAMES_PER_BLOCK + 1];
+                    producer.push(BlockRef {
+                        microphone: &[],
+                        system: &samples,
+                        frames: samples.len(),
+                        host_time: 0,
+                        generation: 1,
+                    });
+                }
+            }
             self.starts.fetch_add(1, Ordering::Relaxed);
             self.rebuilds = Rebuilds::default();
             let Some(failure) = owed(&mut self.start_failure) else {
@@ -726,9 +763,11 @@ mod tests {
             failed_device_changes,
             verdict,
             written,
+            dropped_blocks,
             origin,
         } = &accepted[0];
         assert_eq!(*origin, Origin::Session);
+        assert_eq!(*dropped_blocks, 0);
         assert!(
             partial.starts_with(dir.path()),
             "{} is written where it will live",
@@ -762,6 +801,48 @@ mod tests {
             vec![devices("20-F4-D4-60-E4-29:input")],
             "the devices-changed event reached capture"
         );
+    }
+
+    #[test]
+    fn the_blocks_the_ring_dropped_reach_the_recording() {
+        let dir = TempDir::new();
+        let source = FakeActivity {
+            processes: vec![vec![process(InputState::Running)]],
+            devices: vec![devices("BuiltInMicrophoneDevice")],
+            snapshots: AtomicUsize::new(0),
+            samples: AtomicUsize::new(0),
+        };
+        let mut capture = FakeCapture::new(None);
+        capture.overrun = Overrun::OneBlock;
+        let sink = FakeSink::default();
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| poll(&source, Duration::from_millis(5), stopped, events));
+            scope.spawn(|| {
+                run(
+                    settings(dir.path(), Duration::from_secs(3600)),
+                    devices("BuiltInMicrophoneDevice"),
+                    &mut capture,
+                    &sink,
+                    incoming,
+                    &shutdown,
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !recording_in_progress(&dir.path()) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            shutdown.request();
+            stop.send(()).expect("stop the poller");
+        });
+
+        let accepted = sink.accepted();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].dropped_blocks, 1);
     }
 
     #[test]

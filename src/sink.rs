@@ -47,6 +47,7 @@ pub struct Recording {
     pub failed_device_changes: u32,
     pub verdict: Verdict,
     pub written: Written,
+    pub dropped_blocks: u64,
     pub origin: Origin,
 }
 
@@ -348,10 +349,16 @@ struct Sidecar {
     failed_device_changes: u32,
     silent: bool,
     write_failed: bool,
+    #[serde(skip_serializing_if = "none_dropped")]
+    dropped_blocks: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     recovered: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     on_complete: Option<OnComplete>,
+}
+
+fn none_dropped(blocks: &u64) -> bool {
+    *blocks == 0
 }
 
 fn sidecar(recording: &Recording, completed: &Path, on_complete: Option<OnComplete>) -> Sidecar {
@@ -367,6 +374,7 @@ fn sidecar(recording: &Recording, completed: &Path, on_complete: Option<OnComple
         failed_device_changes,
         verdict,
         written,
+        dropped_blocks,
         origin,
     } = recording;
     let recovered = match origin {
@@ -402,6 +410,7 @@ fn sidecar(recording: &Recording, completed: &Path, on_complete: Option<OnComple
         failed_device_changes: *failed_device_changes,
         silent,
         write_failed,
+        dropped_blocks: *dropped_blocks,
         recovered,
         on_complete,
     }
@@ -680,7 +689,11 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict: _ } = writer.finish();
+        let Finished {
+            error,
+            verdict: _,
+            flow: _,
+        } = writer.finish();
         assert_eq!(error, None, "the test needs a real recording to remux");
     }
 
@@ -697,6 +710,7 @@ mod tests {
             failed_device_changes: 0,
             verdict: Verdict::AudioPresent,
             written: Written::Whole,
+            dropped_blocks: 0,
             origin: Origin::Session,
         }
     }
@@ -1301,6 +1315,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sidecar_says_how_many_blocks_were_dropped() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let (partial, lease) = claim(dir.path(), &stem);
+        encode(&partial);
+
+        let recording = Recording {
+            dropped_blocks: 3,
+            ..recording(partial)
+        };
+        LocalFolder::new(None)
+            .accept(recording, lease)
+            .expect("accept the recording");
+
+        assert_eq!(described(dir.path(), &stem)["dropped_blocks"], 3);
+    }
+
+    #[test]
     fn a_source_the_remux_refuses_is_kept_as_adts_without_a_half_made_m4a() {
         let dir = TempDir::new();
         let stem = file_stem(started_at(), "thebrowser");
@@ -1334,7 +1366,11 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict: _ } = writer.finish();
+        let Finished {
+            error,
+            verdict: _,
+            flow: _,
+        } = writer.finish();
         assert_eq!(error, None);
 
         LocalFolder::new(None)

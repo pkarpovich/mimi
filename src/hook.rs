@@ -1367,6 +1367,7 @@ mod tests {
             failed_device_changes: 0,
             verdict: Verdict::AudioPresent,
             written: Written::Whole,
+            dropped_blocks: 0,
             origin: Origin::Session,
         };
         LocalFolder::new(Some(sender))

@@ -172,7 +172,11 @@ mod tests {
             consumer,
             formats,
         );
-        let Finished { error, verdict: _ } = writer.finish();
+        let Finished {
+            error,
+            verdict: _,
+            flow: _,
+        } = writer.finish();
         assert_eq!(error, None, "the test needs a real recording to remux");
     }
 
