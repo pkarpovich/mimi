@@ -273,13 +273,15 @@ Tests of the timeouts use a clock that advances by one second on every reading. 
 
 ### Task 5: The registry
 
-- [ ] add `Supervisors` with `start` and `close`
-- [ ] write a test that a second `start` while the first supervisor waits for its worker ends the first as `"superseded"` and reaps its child
-- [ ] write a test with three starts and the first worker's reap held by a gate: the third `start` answers `None` without waiting, and after the gate opens a fourth succeeds
-- [ ] write a test that `close` lets a supervisor that is finishing end as `complete` inside the drain wait
-- [ ] write a test that `close` cancels a running and a retiring supervisor after the drain wait, both end as `"shutdown"` or `"superseded"`, both children are reaped, and `close` returns within its two waits
-- [ ] write a test that `close` returns at once when nothing is running
-- [ ] run `mise run check` and the per-task gate - must pass before task 6
+- [x] add `Supervisors` with `start` and `close`
+- [x] write a test that a second `start` while the first supervisor waits for its worker ends the first as `"superseded"` and reaps its child
+- [x] write a test with three starts and the first worker's reap held by a gate: the third `start` answers `None` without waiting, and after the gate opens a fourth succeeds
+- [x] write a test that `close` lets a supervisor that is finishing end as `complete` inside the drain wait
+- [x] write a test that `close` cancels a running and a retiring supervisor after the drain wait, both end as `"shutdown"` or `"superseded"`, both children are reaped, and `close` returns within its two waits
+- [x] write a test that `close` returns at once when nothing is running
+- [x] run `mise run check` and the per-task gate - must pass before task 6
++ `close` waits for `Finished` only inside the drain wait; after a cancel it waits for `Reaped` alone, so a cancelled transcript's `end` line can still be on its way when `close` returns
++ the registry's tests hold a reap through `Gates` of `Supervisor::start_gated`, and share the fakes of the supervisor's tests
 
 ### Task 6: The real worker through the real supervisor
 

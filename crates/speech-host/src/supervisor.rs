@@ -111,6 +111,24 @@ struct Closing {
 
 type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
 
+type Gate = Box<dyn FnOnce() + Send>;
+
+/// Gates is where a test holds a supervisor back.
+pub(crate) struct Gates {
+    pub(crate) reaped: Gate,
+    pub(crate) end: Gate,
+}
+
+impl Gates {
+    /// open holds nothing back.
+    pub(crate) fn open() -> Self {
+        Self {
+            reaped: Box::new(|| {}),
+            end: Box::new(|| {}),
+        }
+    }
+}
+
 struct Shared {
     ledger: Mutex<Ledger>,
     rate: OnceLock<Rate>,
@@ -164,14 +182,15 @@ impl Supervisor {
         tap: Tap,
         clock: impl Fn() -> Instant + Send + Sync + 'static,
     ) -> Self {
-        Self::start_gated(settings, tap, Box::new(clock), || {})
+        Self::start_gated(settings, tap, Box::new(clock), Gates::open())
     }
 
-    fn start_gated(
+    /// start_gated is `start` with the places where a test holds the supervisor back.
+    pub(crate) fn start_gated(
         settings: Settings,
         tap: Tap,
-        clock: Clock,
-        before_end: impl FnOnce() + Send + 'static,
+        clock: Box<dyn Fn() -> Instant + Send + Sync>,
+        gates: Gates,
     ) -> Self {
         let (reports, inbox) = mpsc::channel();
         let (announce, progress) = mpsc::channel();
@@ -180,7 +199,7 @@ impl Supervisor {
             inbox,
             progress: announce,
         };
-        thread::spawn(move || control(settings, tap, clock, channels, before_end));
+        thread::spawn(move || control(settings, tap, clock, channels, gates));
         Self { reports, progress }
     }
 
@@ -195,13 +214,7 @@ impl Supervisor {
     }
 }
 
-fn control(
-    settings: Settings,
-    tap: Tap,
-    clock: Clock,
-    channels: Channels,
-    before_end: impl FnOnce() + Send + 'static,
-) {
+fn control(settings: Settings, tap: Tap, clock: Clock, channels: Channels, gates: Gates) {
     let Settings {
         program,
         arguments,
@@ -214,6 +227,10 @@ fn control(
         inbox,
         progress,
     } = channels;
+    let Gates {
+        reaped: before_reaped,
+        end: before_end,
+    } = gates;
 
     let mut transcript = match Transcript::create(&partial, started_at) {
         Ok(transcript) => transcript,
@@ -350,6 +367,7 @@ fn control(
         }
     };
     shared.abandoned.store(true, Ordering::SeqCst);
+    before_reaped();
     let _ = progress.send(Progress::Reaped);
 
     let (fed, heard) = loop {
@@ -565,7 +583,7 @@ fn conclude(transcript: &mut Transcript, outcome: Outcome) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
     use std::path::Path;
 
@@ -574,13 +592,13 @@ mod tests {
     use super::*;
     use crate::tee::{Block, Offer, TEE_SLOTS, Tee, tee};
 
-    const WAIT: Duration = Duration::from_secs(10);
+    pub(crate) const WAIT: Duration = Duration::from_secs(10);
     const NEVER: Duration = Duration::from_secs(1_000_000);
     const FRAMES: u32 = 240;
     const STARTED_AT: &str = "2026-12-10T14:32:05+01:00";
 
     const READY: &str = r#"{"kind":"ready","protocol":1,"engine":"fake"}"#;
-    const ANSWERS: [&str; 7] = [
+    pub(crate) const ANSWERS: [&str; 7] = [
         READY,
         r#"{"kind":"phrase","lane":0,"id":0,"start":0,"end":240,"text":"one"}"#,
         r#"{"kind":"phrase","lane":1,"id":1,"start":0,"end":240,"text":"two"}"#,
@@ -590,10 +608,10 @@ mod tests {
         r#"{"kind":"bye","position":960}"#,
     ];
 
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let path =
                 std::env::temp_dir().join(format!("speech-super-{}-{name}", std::process::id()));
             fs::create_dir(&path).unwrap();
@@ -604,11 +622,11 @@ mod tests {
             self.0.join("meeting.aac.partial")
         }
 
-        fn transcript(&self) -> PathBuf {
+        pub(crate) fn transcript(&self) -> PathBuf {
             self.0.join("meeting.live.jsonl")
         }
 
-        fn pid(&self) -> PathBuf {
+        pub(crate) fn pid(&self) -> PathBuf {
             self.0.join("pid")
         }
 
@@ -616,12 +634,12 @@ mod tests {
             self.0.join("capture")
         }
 
-        fn lines(&self) -> Vec<String> {
+        pub(crate) fn lines(&self) -> Vec<String> {
             let text = fs::read_to_string(self.transcript()).unwrap();
             text.lines().map(str::to_owned).collect()
         }
 
-        fn fake(&self, script: &str, timeouts: Timeouts) -> Settings {
+        pub(crate) fn fake(&self, script: &str, timeouts: Timeouts) -> Settings {
             Settings {
                 program: PathBuf::from("/bin/sh"),
                 arguments: vec![
@@ -677,7 +695,7 @@ mod tests {
         }
     }
 
-    fn alive(pid: &str) -> bool {
+    pub(crate) fn alive(pid: &str) -> bool {
         let status = Command::new("/bin/ps")
             .args(["-p", pid])
             .stdout(Stdio::null())
@@ -715,7 +733,7 @@ mod tests {
         }
     }
 
-    fn block(position: u64, frames: u32) -> Block {
+    pub(crate) fn block(position: u64, frames: u32) -> Block {
         Block {
             rate: Rate::new(24_000).unwrap(),
             position,
@@ -728,13 +746,13 @@ mod tests {
         assert_eq!(tee.offer(block(position, FRAMES)), Offer::Queued);
     }
 
-    fn meeting(tee: Tee, ending: Ending) {
+    pub(crate) fn meeting(tee: Tee, ending: Ending) {
         offer(&tee, 0);
         offer(&tee, 480);
         tee.close(ending);
     }
 
-    fn answering(lines: &[&str]) -> String {
+    pub(crate) fn answering(lines: &[&str]) -> String {
         let mut script = "cat > /dev/null; printf '%s\\n'".to_owned();
         for line in lines {
             script.push_str(&format!(" '{line}'"));
@@ -742,7 +760,7 @@ mod tests {
         script
     }
 
-    fn end_line(outcome: Outcome) -> String {
+    pub(crate) fn end_line(outcome: Outcome) -> String {
         serde_json::to_string(&TranscriptLine::End(outcome)).unwrap()
     }
 
@@ -1013,13 +1031,17 @@ mod tests {
         let dir = TempDir::new("gate");
         let (release, gate) = mpsc::channel::<()>();
         let (tee, tap) = tee(TEE_SLOTS);
+        let gates = Gates {
+            end: Box::new(move || {
+                let _ = gate.recv_timeout(WAIT);
+            }),
+            ..Gates::open()
+        };
         let supervisor = Supervisor::start_gated(
             dir.fake(&answering(&ANSWERS), Timeouts::default()),
             tap,
             Box::new(Instant::now),
-            move || {
-                let _ = gate.recv_timeout(WAIT);
-            },
+            gates,
         );
         let running = Running {
             supervisor,
