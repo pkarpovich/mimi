@@ -90,7 +90,7 @@ impl Shutdown {
         after_session.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    /// request raises the flag SIGINT and SIGTERM raise, so whatever watches it stops now.
     pub fn request(&self) {
         let Self {
             now,

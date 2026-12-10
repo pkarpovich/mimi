@@ -255,33 +255,49 @@ fn run() -> ExitCode {
     });
 
     let sink = Deferred::spawn(folder);
+    let settings = Settings {
+        output_dir,
+        prefixes: meeting_bundle_prefixes,
+        sample_rate,
+        bit_rate,
+        grace: Duration::from_secs(stop_grace_seconds.into()),
+        completion_hook,
+    };
 
-    session::run(
-        Settings {
-            output_dir,
-            prefixes: meeting_bundle_prefixes,
-            sample_rate,
-            bit_rate,
-            grace: Duration::from_secs(stop_grace_seconds.into()),
-            completion_hook,
-        },
-        devices,
-        &mut capture,
-        &sink,
-        incoming,
+    run_until_exit(
+        sink,
         &shutdown,
+        |sink| session::run(settings, devices, &mut capture, sink, incoming, &shutdown),
+        Deferred::join,
+        || {
+            if recovery.join().is_err() {
+                error!("the recovery of interrupted sessions panicked");
+            }
+        },
+        || {
+            if let Some(hook) = hook {
+                hook.join();
+            }
+        },
     );
-
-    sink.join();
-    if recovery.join().is_err() {
-        error!("the recovery of interrupted sessions panicked");
-    }
-    if let Some(hook) = hook {
-        hook.join();
-    }
     drop(unwatch);
     drop(stop);
     ExitCode::SUCCESS
+}
+
+fn run_until_exit<S>(
+    sink: S,
+    shutdown: &Shutdown,
+    run: impl FnOnce(&S),
+    join_sink: impl FnOnce(S),
+    join_recovery: impl FnOnce(),
+    join_hook: impl FnOnce(),
+) {
+    run(&sink);
+    shutdown.request();
+    join_sink(sink);
+    join_recovery();
+    join_hook();
 }
 
 fn install() -> ExitCode {
@@ -323,6 +339,8 @@ fn uninstall() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
     #[test]
@@ -330,5 +348,31 @@ mod tests {
         let printed = version();
         assert!(printed.starts_with("mimi "));
         assert!(printed.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn the_exit_raises_the_shutdown_before_it_joins_anything() {
+        let shutdown = Shutdown::new();
+        let log = RefCell::new(Vec::new());
+        let note = |step: &'static str| log.borrow_mut().push((step, shutdown.requested()));
+
+        run_until_exit(
+            "sink",
+            &shutdown,
+            |_| note("run"),
+            note,
+            || note("recovery"),
+            || note("hook"),
+        );
+
+        assert_eq!(
+            *log.borrow(),
+            [
+                ("run", false),
+                ("sink", true),
+                ("recovery", true),
+                ("hook", true),
+            ]
+        );
     }
 }

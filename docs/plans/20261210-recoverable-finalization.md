@@ -335,11 +335,11 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 6: The exit order
 
-- [ ] make `Shutdown::request` a method outside `#[cfg(test)]`
-- [ ] extract what follows the poller's spawn in `src/main.rs` into the generic function of Technical Details (the sink by value, `run` borrowing it, `join_sink` consuming it, two more closures, `&Shutdown`) and call it with the real parts
-- [ ] write a test that passes closures writing into a shared log and asserts the order: run, sink joined with `shutdown.requested()` already true, recovery joined, hook joined
-- [ ] verify the existing tests `a_raised_shutdown_does_not_wait_for_the_child` and `a_raised_shutdown_leaves_an_undelivered_recording_pending` in `src/hook.rs` still pass with the non-test `request`; add no duplicate
-- [ ] run `mise run check` and the per-task gate - must pass before task 7
+- [x] make `Shutdown::request` a method outside `#[cfg(test)]`
+- [x] extract what follows the poller's spawn in `src/main.rs` into the generic function of Technical Details (the sink by value, `run` borrowing it, `join_sink` consuming it, two more closures, `&Shutdown`) and call it with the real parts
+- [x] write a test that passes closures writing into a shared log and asserts the order: run, sink joined with `shutdown.requested()` already true, recovery joined, hook joined
+- [x] verify the existing tests `a_raised_shutdown_does_not_wait_for_the_child` and `a_raised_shutdown_leaves_an_undelivered_recording_pending` in `src/hook.rs` still pass with the non-test `request`; add no duplicate
+- [x] run `mise run check` and the per-task gate - must pass before task 7
 
 ### Task 7: Flow statistics
 
