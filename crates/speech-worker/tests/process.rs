@@ -1,0 +1,235 @@
+#![forbid(unsafe_code)]
+
+use std::io::{ErrorKind, Read, Write};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use speech_protocol::{Header, Hello, Kind, Lanes, Line, Lines, PROTOCOL, Rate};
+
+const RATE: u32 = 44_100;
+const DEADLINE: Duration = Duration::from_secs(10);
+const POLL: Duration = Duration::from_millis(10);
+
+// macOS marks a new pipe close-on-exec only after creating it, so a spawn on another test
+// thread can inherit the read end of stdout and keep it open after this side has dropped it.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+enum Stdout {
+    Read,
+    Dropped,
+}
+
+struct Worker(Child);
+
+impl Worker {
+    fn wait(&mut self) -> ExitStatus {
+        let Self(child) = self;
+        let started = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                started.elapsed() < DEADLINE,
+                "the worker is still running after {DEADLINE:?}"
+            );
+            thread::sleep(POLL);
+        }
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let Self(child) = self;
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+struct Outcome {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).unwrap();
+        bytes
+    })
+}
+
+fn work(input: Vec<u8>, stdout: Stdout) -> Outcome {
+    let guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
+    let child = Command::new(env!("CARGO_BIN_EXE_mimi-speech"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(guard);
+    let mut worker = Worker(child);
+    let Worker(child) = &mut worker;
+    let mut stdin = child.stdin.take().unwrap();
+    let pipe = child.stdout.take().unwrap();
+    let stderr = drain(child.stderr.take().unwrap());
+    let stdout = match stdout {
+        Stdout::Read => Some(drain(pipe)),
+        Stdout::Dropped => {
+            drop(pipe);
+            None
+        }
+    };
+    let writer = thread::spawn(move || {
+        let Err(error) = stdin.write_all(&input) else {
+            return;
+        };
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe, "{error}");
+    });
+    let status = worker.wait();
+    writer.join().unwrap();
+    Outcome {
+        code: status.code(),
+        stdout: match stdout {
+            Some(reader) => reader.join().unwrap(),
+            None => Vec::new(),
+        },
+        stderr: String::from_utf8(stderr.join().unwrap()).unwrap(),
+    }
+}
+
+fn record(kind: Kind, frames: u32, position: u64, payload: &[u8]) -> Vec<u8> {
+    let header = Header {
+        kind,
+        frames,
+        position,
+        payload_len: payload.len() as u32,
+    };
+    let mut bytes = header.encode().to_vec();
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+fn hello() -> Vec<u8> {
+    let hello = Hello {
+        protocol: PROTOCOL,
+        rate: Rate::new(RATE).unwrap(),
+        lanes: Lanes::new(2).unwrap(),
+    };
+    record(Kind::Hello, 0, 0, &hello.payload())
+}
+
+fn pcm(position: u64, frames: u32) -> Vec<u8> {
+    record(Kind::Pcm, frames, position, &vec![0; frames as usize * 8])
+}
+
+fn lines(output: &[u8]) -> Vec<Line> {
+    let mut decoder = Lines::default();
+    let mut found = Vec::new();
+    let mut rest = output;
+    while !rest.is_empty() {
+        let (consumed, line) = decoder.feed(rest).unwrap();
+        rest = &rest[consumed..];
+        if let Some(line) = line {
+            found.push(line);
+        }
+    }
+    decoder.finish().unwrap();
+    found
+}
+
+fn ready() -> Line {
+    Line::Ready {
+        protocol: PROTOCOL,
+        engine: "inert".to_owned(),
+    }
+}
+
+fn phrase(lane: u8, id: u64, start: u64, end: u64) -> Line {
+    Line::Phrase {
+        lane,
+        id,
+        start,
+        end,
+        text: format!("{} frames", end - start),
+    }
+}
+
+#[test]
+fn a_whole_session_is_answered_and_exits_0() {
+    let mut input = hello();
+    input.extend(pcm(0, 50_000));
+    input.extend(record(Kind::Gap, 100, 50_000, &[]));
+    input.extend(pcm(50_100, 1_000));
+    input.extend(record(Kind::End, 0, 51_100, &[]));
+    let Outcome {
+        code,
+        stdout,
+        stderr,
+    } = work(input, Stdout::Read);
+    assert_eq!(
+        lines(&stdout),
+        [
+            ready(),
+            phrase(0, 0, 0, 44_100),
+            phrase(1, 1, 0, 44_100),
+            phrase(0, 2, 44_100, 50_000),
+            phrase(1, 3, 44_100, 50_000),
+            Line::Gap {
+                start: 50_000,
+                end: 50_100
+            },
+            phrase(0, 4, 50_100, 51_100),
+            phrase(1, 5, 50_100, 51_100),
+            Line::Bye { position: 51_100 },
+        ]
+    );
+    assert_eq!(stderr, "");
+    assert_eq!(code, Some(0));
+}
+
+#[test]
+fn input_cut_inside_a_record_exits_2() {
+    let mut input = hello();
+    let cut = pcm(0, 1_000);
+    input.extend_from_slice(&cut[..cut.len() / 2]);
+    let Outcome {
+        code,
+        stdout,
+        stderr,
+    } = work(input, Stdout::Read);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert_eq!(lines(&stdout), [ready()]);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+}
+
+#[test]
+fn input_that_stops_without_end_exits_3() {
+    let mut input = hello();
+    input.extend(pcm(0, 1_000));
+    let Outcome {
+        code,
+        stdout,
+        stderr,
+    } = work(input, Stdout::Read);
+    assert_eq!(code, Some(3), "{stderr}");
+    assert_eq!(lines(&stdout), [ready()]);
+}
+
+#[test]
+fn a_closed_stdout_exits_4_without_a_panic() {
+    let Outcome {
+        code,
+        stdout: _,
+        stderr,
+    } = work(hello(), Stdout::Dropped);
+    assert_eq!(code, Some(4), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(
+        stderr.starts_with("mimi-speech: a line cannot be written: "),
+        "{stderr}"
+    );
+}

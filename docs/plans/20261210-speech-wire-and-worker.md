@@ -255,13 +255,13 @@ The worker's place at run time, for the next plan and for nothing in this one: b
 
 ### Task 4: The worker as a process
 
-- [ ] add `crates/speech-worker/tests/process.rs` with a harness that spawns `env!("CARGO_BIN_EXE_mimi-speech")` with piped stdin, stdout and stderr, writes the input on one thread and reads stdout and stderr on others, treats `BrokenPipe` on that write as the child having stopped reading and not as a failure, waits for the exit by polling `try_wait` against a deadline, and kills and reaps the child when it is dropped, so a failed assertion or a missed deadline leaves no process behind
-- [ ] write a test that sends hello, pcm at 44100 Hz, a gap, more pcm and end, closes stdin, and asserts the lines on stdout in order and exit code 0
-- [ ] write a test that closes stdin after half a record and asserts exit code 2 and one line on stderr
-- [ ] write a test that closes stdin after whole records without end and asserts exit code 3 and no `bye`
-- [ ] write a test that drops the reader of stdout and then sends only hello: the flush of `ready` fails, and the test asserts exit code 4, the one diagnostic line on stderr and no panic message
-- [ ] verify no test in this file reads or writes a pipe on the thread that enforces the deadline
-- [ ] run `mise run check` and the per-task gate - must pass before task 5
+- [x] add `crates/speech-worker/tests/process.rs` with a harness that spawns `env!("CARGO_BIN_EXE_mimi-speech")` with piped stdin, stdout and stderr, writes the input on one thread and reads stdout and stderr on others, treats `BrokenPipe` on that write as the child having stopped reading and not as a failure, waits for the exit by polling `try_wait` against a deadline, and kills and reaps the child when it is dropped, so a failed assertion or a missed deadline leaves no process behind
+- [x] write a test that sends hello, pcm at 44100 Hz, a gap, more pcm and end, closes stdin, and asserts the lines on stdout in order and exit code 0
+- [x] write a test that closes stdin after half a record and asserts exit code 2 and one line on stderr
+- [x] write a test that closes stdin after whole records without end and asserts exit code 3 and no `bye`
+- [x] write a test that drops the reader of stdout and then sends only hello: the flush of `ready` fails, and the test asserts exit code 4, the one diagnostic line on stderr and no panic message
+- [x] verify no test in this file reads or writes a pipe on the thread that enforces the deadline
+- [x] run `mise run check` and the per-task gate - must pass before task 5
 
 ### Task 5: Verify acceptance criteria
 
