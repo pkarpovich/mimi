@@ -12,6 +12,7 @@ name = "mimi-speech"
 path = "src/main.rs"
 
 [dependencies]
+rubato = "5.1.0"
 speech-protocol = { path = "../speech-protocol" }
 thiserror = "2.0.20"
 

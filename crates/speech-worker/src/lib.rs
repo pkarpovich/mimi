@@ -4,4 +4,5 @@ pub mod backlog;
 pub mod engine;
 pub mod inert;
 pub mod mel;
+pub mod resample;
 pub mod worker;

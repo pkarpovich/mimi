@@ -83,11 +83,11 @@
 
 ### Task 4: the resampler
 
-- [ ] add `rubato` at its current release. `src/resample.rs`: `pub struct Resampler` with `new(rate: Rate)`, `push(&mut self, samples: &[f32]) -> Vec<f32>` and `finish(&mut self) -> Vec<f32>`. Output is 16 kHz. At 16 kHz input it copies
-- [ ] the resampler's own delay is removed: the first output sample belongs to the first input sample. After `finish`, the total output is `input * 16000 / rate` samples, rounded down, whatever sizes were pushed
-- [ ] test: 48000, 44100, 24000 and 16000 Hz, three seconds each, pushed in pieces of 512 and of 4096 frames: the total count is exact for each
-- [ ] test: an impulse at input sample 4800 of a 48 kHz stream has its largest output sample within 2 samples of 1600
-- [ ] run the gate
+- [x] add `rubato` at its current release. `src/resample.rs`: `pub struct Resampler` with `new(rate: Rate)`, `push(&mut self, samples: &[f32]) -> Vec<f32>` and `finish(&mut self) -> Vec<f32>`. Output is 16 kHz. At 16 kHz input it copies
+- [x] the resampler's own delay is removed: the first output sample belongs to the first input sample. After `finish`, the total output is `input * 16000 / rate` samples, rounded down, whatever sizes were pushed
+- [x] test: 48000, 44100, 24000 and 16000 Hz, three seconds each, pushed in pieces of 512 and of 4096 frames: the total count is exact for each
+- [x] test: an impulse at input sample 4800 of a 48 kHz stream has its largest output sample within 2 samples of 1600
+- [x] run the gate
 
 ### Task 5: the greedy decoder
 
