@@ -74,12 +74,12 @@
 
 ### Task 3: the log-mel
 
-- [ ] `src/mel.rs`: `pub struct Mel` with `Mel::new()` and `pub fn frame(&self, samples: &[f32; 320], out: &mut Vec<f32>)`, exactly as in "The log-mel" under Technical Details
-- [ ] `pub struct Framer`: `push(&mut self, samples: &[f32]) -> usize` appends 64 values per finished frame to an inner buffer and keeps the samples the next frame needs. `take(&mut self, frames: usize) -> Vec<f32>`, `pending(&self) -> usize`
-- [ ] test: `tests/data/signal.f32` gives `tests/data/mel.f32` within 2e-3 on every value (measured: 2.8e-4), 199 frames
-- [ ] test: the same signal pushed in pieces of 1, 7, 160, 319, 4096 samples gives exactly the frames of one push
-- [ ] test: 319 samples give no frame, the 320th gives one, and 160 more give the second
-- [ ] run the gate
+- [x] `src/mel.rs`: `pub struct Mel` with `Mel::new()` and `pub fn frame(&self, samples: &[f32; 320], out: &mut Vec<f32>)`, exactly as in "The log-mel" under Technical Details
+- [x] `pub struct Framer`: `push(&mut self, samples: &[f32]) -> usize` appends 64 values per finished frame to an inner buffer and keeps the samples the next frame needs. `take(&mut self, frames: usize) -> Vec<f32>`, `pending(&self) -> usize`
+- [x] test: `tests/data/signal.f32` gives `tests/data/mel.f32` within 2e-3 on every value (measured: 2.8e-4), 199 frames
+- [x] test: the same signal pushed in pieces of 1, 7, 160, 319, 4096 samples gives exactly the frames of one push
+- [x] test: 319 samples give no frame, the 320th gives one, and 160 more give the second
+- [x] run the gate
 
 ### Task 4: the resampler
 
