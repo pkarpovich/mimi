@@ -164,11 +164,12 @@
 
 ### Task 13: documentation
 
-- [ ] `README.md`: the live transcript needs a model. How to build it with `scripts/speech-model.fish`, where it lives, what it costs while a meeting runs (about 1.1 GB and under half a core at low priority), what a transcript says when the model is absent, and that the audio never leaves the machine
-- [ ] `CLAUDE.md`: the module layout of `speech-worker`, and one section with the rules that were measured: the mel is computed outside the graphs, the context is given as 16 frames and never read from the manifest, state tensors are bound by name, the device policy is set to the CPU on every session, no LTO while `ort` is at rc.15, only the host makes gaps. It also says how the three files in `crates/speech-worker/tests/data` are made, as one command that was run and gave the same bytes: `uv run --no-project --python 3.12 --with-requirements scripts/speech-model/requirements.txt --with "gigaam @ git+https://github.com/salute-developers/GigaAM.git@<the commit in scripts/speech-model.fish>" python -I scripts/speech-model/fixtures.py crates/speech-worker/tests/data`
-- [ ] run the gate
+- [x] `README.md`: the live transcript needs a model. How to build it with `scripts/speech-model.fish`, where it lives, what it costs while a meeting runs (about 1.1 GB and under half a core at low priority), what a transcript says when the model is absent, and that the audio never leaves the machine
+- [x] `CLAUDE.md`: the module layout of `speech-worker`, and one section with the rules that were measured: the mel is computed outside the graphs, the context is given as 16 frames and never read from the manifest, state tensors are bound by name, the device policy is set to the CPU on every session, no LTO while `ort` is at rc.15, only the host makes gaps. It also says how the three files in `crates/speech-worker/tests/data` are made, as one command that was run and gave the same bytes: `uv run --no-project --python 3.12 --with-requirements scripts/speech-model/requirements.txt --with "gigaam @ git+https://github.com/salute-developers/GigaAM.git@<the commit in scripts/speech-model.fish>" python -I scripts/speech-model/fixtures.py crates/speech-worker/tests/data`
+- [x] run the gate
 + since task 11 `Mimi.app` ships the worker: the sentence of `CLAUDE.md` that says it does not, and the one that calls the worker inert, are out of date
 + README and `CLAUDE.md` state the word hold as measured, not as a bound
++ the cost in the README was measured again on a paced two-lane stream at 48 kHz: 0.42 of a core, peak footprint 1.10 GB. The fixtures command gave the committed bytes
 
 ## Technical Details
 

@@ -24,7 +24,7 @@ src/remux.rs            ADTS -> m4a packet copy at completion
 src/sink.rs             Sink trait, local folder, start record and lease, commit order, sidecar JSON
 src/sink/recover.rs     completion of the sessions a dead daemon left, pure recovery decision
 src/finish.rs           the deferred sink: the finisher thread
-src/speech.rs           the live transcript switch: the worker beside the executable, the registry
+src/speech.rs           the live transcript switch: the worker beside the executable, its model directory, the registry
 src/hook.rs             completion-hook thread: sidecar ledger, shell run, retry
 src/executable.rs       the running binary's identity, and the watch that retires the daemon when it is swapped
 src/service.rs          launchd agent install/uninstall
@@ -36,7 +36,20 @@ crates/speech-protocol/src/lib.rs      record header, limits, lanes, millis
 crates/speech-protocol/src/hello.rs    the hello payload
 crates/speech-protocol/src/records.rs  incremental decoder of the recorder's records
 crates/speech-protocol/src/lines.rs    the worker's lines and their incremental decoder
-crates/speech-worker/src/main.rs       mimi-speech: the inert worker loop and its exit codes
+crates/speech-worker/src/main.rs       mimi-speech: arguments, the reader thread, exit codes
+crates/speech-worker/src/lib.rs        what the binary and the parity command share
+crates/speech-worker/src/engine.rs     Engine trait and Unit
+crates/speech-worker/src/inert.rs      the engine without a model
+crates/speech-worker/src/worker.rs     records -> engine -> lines, and the reader
+crates/speech-worker/src/backlog.rs    the queue of records, bounded by the audio it holds
+crates/speech-worker/src/mel.rs        pure log-mel
+crates/speech-worker/src/resample.rs   to 16 kHz, with the resampler's delay removed
+crates/speech-worker/src/greedy.rs     pure RNN-T greedy decoder over a Scorer
+crates/speech-worker/src/words.rs      pure pieces -> word releases
+crates/speech-worker/src/place.rs      pure token frames -> positions of the recording
+crates/speech-worker/src/model.rs      model directory, ONNX sessions, the acoustic step
+crates/speech-worker/src/gigaam.rs     the engine: one stream per lane over Acoustics
+crates/speech-worker/examples/parity.rs  the engine on the real model against the vendor's loop
 crates/speech-worker/tests/process.rs  the built worker run as a process
 crates/speech-worker/tests/host.rs     the built worker run through the supervisor
 crates/speech-host/src/tee.rs          the writer's hand-off of written blocks, its ending
@@ -62,11 +75,11 @@ The crates under `crates/` have no exception at all: each crate root, the integr
 
 ## The speech wire format
 
-Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and answering with lines on stdout. A crash, a hang or a memory leak in an engine then costs the transcript of one meeting and never the recording. So far the worker is inert - it recognizes nothing. The recorder starts it only with `live_transcript` on, and `Mimi.app` does not ship it. The format is version 1 with no promise of stability, and it is defined by bytes and JSON rather than by Rust types, because the engine may turn out to be reachable only from another language.
+Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and answering with lines on stdout. A crash, a hang or a memory leak in an engine then costs the transcript of one meeting and never the recording. The recorder starts it only with `live_transcript` on and always with `--model <dir>`, and `Mimi.app` ships it. Without arguments its engine is the inert one, which recognizes nothing and keeps the protocol and supervisor tests independent of any model. The format is version 1 with no promise of stability, and it is defined by bytes and JSON rather than by Rust types, so that an engine written in another language can speak it.
 
 **The worker is its own package, not a second binary of `mimi`.** `build.rs` embeds the daemon's `Info.plist` into every executable of its package, so a `[[bin]]` there would carry the daemon's bundle identifier and microphone usage strings. Cargo dependencies also belong to a package, so the engine's runtime would enter the recorder's graph.
 
-**The library and the worker are two members, not one with both targets.** The recorder depends on `speech-protocol` through `speech-host`, and the day the engine becomes a dependency of the worker's package it must not become a dependency of the recorder.
+**`speech-protocol` and the worker are two members, not one with both targets.** The recorder depends on `speech-protocol` through `speech-host`, and the engine's runtime, a dependency of the worker's package, must not become a dependency of the recorder.
 
 **`default-members` is what makes the check cover the crates.** With `members` alone, `cargo test` and `cargo clippy --all-targets` check the root package only, and a member with dead code and a test that does not compile passes both. `mise run check` and CI name no `--workspace`, so a new crate goes into both lists.
 
@@ -74,13 +87,41 @@ Transcription runs in a process of its own, `mimi-speech`, fed PCM on stdin and 
 
 **Hello is sent when the rate is known,** which is when the first block of audio exists, so a worker waits for it without a deadline of its own.
 
-**`ready` means hello was accepted, not that an engine is loaded.** A `gap` line only answers a gap record the recorder sent and has to match it exactly; the recorder refuses any other as a protocol violation. A worker that loads slowly therefore holds the audio that arrives meanwhile rather than discarding it, and letting version 1 drop audio means changing the monitor's gap rule first.
+**`ready` means hello was accepted.** With `--model` the model opens before the first record is taken, so the load counts against the host's ready timeout, and the reader thread takes audio off the pipe meanwhile. A `gap` line only answers a gap record the recorder sent and has to match it exactly; the recorder refuses any other as a protocol violation. A worker that loads slowly therefore holds the audio that arrives meanwhile rather than discarding it, and letting version 1 drop audio means changing the monitor's gap rule first.
 
 **A gap is a boundary.** Lost audio is a record of its own, ranges are contiguous, and nothing is concatenated across the hole: the pending phrases are printed, then the `gap`, and a new run starts at its end.
 
 **Only an end record completes a session.** End of input alone cannot tell a finished meeting from a killed recorder, so only the first is exit 0 with `bye`. A killed recorder is exit 3 when the input stops between records, and exit 2, a truncated stream, when it stops inside one - the likelier cut, since a pcm record is far larger than a pipe takes at once - so exit 2 alone does not prove a protocol bug. Nothing after the end record is looked at: the outcome must not depend on how the pipe cut the bytes into reads, and `bye` must not wait for the recorder to close the pipe.
 
 **Limits live inside the decoders.** A length from the wire is checked before anything is allocated for it, and `Lines` refuses an over-long line as soon as the limit is passed rather than after a newline - a `read_line` followed by a length check has the line in memory by then. The library has no I/O: it takes byte slices and returns at most one record or line per call, and whoever owns a pipe feeds it.
+
+## The speech engine
+
+GigaAM-v4 RNN-T in streaming mode, on the CPU through ONNX Runtime. The model is a directory that `scripts/speech-model.fish` builds on the user's machine: the worker checks it, mimi never downloads it, and every `ModelError` is exit 5, which the transcript reports as `no model`.
+
+**The mel is computed outside the graphs.** The graphs take log-mel features, so `mel.rs` has to be the featurizer the model was trained with: a golden file made by torchaudio holds it to 2e-3. It is a direct transform over precomputed tables, with no FFT dependency.
+
+**The context is 16 frames, a constant, never read from the manifest.** It is the `context_frames` input of the step graph, not a property of the files: `scripts/speech-model/build.py` exports the graphs with 160 ms of future context and runs the reference loop with 640 ms. 16 frames of 40 ms are the 640 ms, and the worker's manifest has no field for it.
+
+**One call is one packet of 64 mel frames.** Two packets are never joined into one call, and a full packet has to give exactly 16 encoded frames, because every position rests on a token frame being 640 samples at 16 kHz. The parity command compares tokens and their frames with the vendor's loop.
+
+**State tensors are bound by name.** The 4 frontend and 54 cache tensors go back in as `next_*` of the same index, never by their order or their shape.
+
+**The device policy is set to the CPU on every session.** The builder of `ort` sets `MaxEfficiency` by itself and no error says so. Measured before the engine was written, without the call: 7.5 s to load instead of 3.2 s, 6.4 times real time per lane instead of 9.4, a peak of 1.26 GB instead of 1.10 GB. Every session goes through `model::session`.
+
+**No LTO while `ort` is at `=2.0.0-rc.15`.** pykeio/ort#681 reports that the release link fails under LTO on macOS. It was not reproduced here.
+
+**A word waits for the next one.** `words.rs` releases what stands before the last piece that starts a word, and everything when a packet brings no token. Measured as a replay of the parity clip's tokens: a piece was held 0.64 s in the median and 1.28 s at the 95th percentile. That is not a bound: while each packet brings only continuation pieces the hold goes on, and the limit of 64 pieces acts only when no held piece starts a word.
+
+**Only the host makes gaps.** The monitor refuses a `gap` line the host did not ask for, so a worker that falls behind never drops audio: the backlog blocks at 10 s of audio, the feed's write stops, the tee fills and the host writes the gap record.
+
+**A test never needs the model directory.** The real runtime is tested on `echo.onnx`, the loops on scripted scorers and acoustics. What only the real model can prove is `mise run speech-parity`, which is not part of `mise run check` and fails when the model is absent. Run it after any change to the engine.
+
+The three files in `crates/speech-worker/tests/data` come from one command, which gave the committed bytes when it was run:
+
+```sh
+uv run --no-project --python 3.12 --with-requirements scripts/speech-model/requirements.txt --with "gigaam @ git+https://github.com/salute-developers/GigaAM.git@323ca6982c2238f9a7dd728e769dce09e1bcb908" python -I scripts/speech-model/fixtures.py crates/speech-worker/tests/data
+```
 
 ## The recorder side of the live transcript
 
@@ -270,6 +311,6 @@ The unsafe Core Audio surface cannot be unit tested. The answer is not "no tests
 
 Crash states are built by hand in a temporary directory and handed to `recover`. No test sleeps to prove an order: a test that needs "A did not wait for B" blocks B on a channel the test holds.
 
-The speech library is tested on byte slices, with encodings asserted against golden bytes because a round trip cannot catch an encoder and a decoder that are wrong the same way. The worker's loop is tested over any reader and writer. The integration tests are two, both in `crates/speech-worker/tests`, because Cargo gives the path of a built executable only to an integration test of its own package. `process.rs` covers what the loop cannot reach, exit codes and a closed stdout; it does no pipe I/O on the thread that enforces the deadline and kills and reaps the child on every path. `host.rs` drives the real worker through the real supervisor, so the two halves cannot drift. The rest of `speech-host` is tested on values and against `/bin/sh` fakes with an injected clock, and what the supervisor sends is checked by decoding a fake's stdin with `Records`. The recorder's session tests use a fake `Transcripts` and start no process.
+The speech library is tested on byte slices, with encodings asserted against golden bytes because a round trip cannot catch an encoder and a decoder that are wrong the same way. The worker's loop is tested over any reader and writer, with a scripted engine for the order of its calls. The integration tests are two, both in `crates/speech-worker/tests`, because Cargo gives the path of a built executable only to an integration test of its own package. `process.rs` covers what the loop cannot reach, exit codes and a closed stdout; it does no pipe I/O on the thread that enforces the deadline and kills and reaps the child on every path. `host.rs` drives the real worker through the real supervisor, so the two halves cannot drift. The rest of `speech-host` is tested on values and against `/bin/sh` fakes with an injected clock, and what the supervisor sends is checked by decoding a fake's stdin with `Records`. The recorder's session tests use a fake `Transcripts` and start no process.
 
 Before calling anything done: `mise run check` (fmt, clippy `-D warnings`, tests) is green, the unsafe grep above passes, and every module file is declared with `mod <name>;` in its parent - an undeclared module is not compiled, and neither are its tests.
