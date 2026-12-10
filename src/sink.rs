@@ -13,11 +13,11 @@ use tracing::{info, warn};
 
 use crate::activity::BundleId;
 use crate::capture::Verdict;
-use crate::remux;
+use crate::remux::{self, M4A_EXTENSION, Remuxed};
 use crate::writer::Written;
 
 const PARTIAL_EXTENSION: &str = "partial";
-const M4A_EXTENSION: &str = "m4a";
+const STAGED_EXTENSION: &str = "staged";
 
 /// AUDIO_EXTENSION is what a recording kept as the ADTS it was written as is named with.
 pub const AUDIO_EXTENSION: &str = "aac";
@@ -64,7 +64,7 @@ pub enum SinkError {
 
 /// Sink is what a finished recording is handed to; v1 has one, the local folder.
 pub trait Sink {
-    fn accept(&self, recording: Recording) -> Result<(), SinkError>;
+    fn accept(&self, recording: Recording, lease: Lease) -> Result<(), SinkError>;
 }
 
 /// CompletionHook records whether a completion hook was configured when a session started.
@@ -97,7 +97,9 @@ impl Lease {
     /// discard removes the start record while the lock on it is still held.
     pub fn discard(self) {
         match self {
-            Self::Held { _record: _, path } => remove(&path),
+            Self::Held { _record: _, path } => {
+                remove(&path);
+            }
             Self::Absent => {}
         }
     }
@@ -114,64 +116,11 @@ impl LocalFolder {
 }
 
 impl Sink for LocalFolder {
-    fn accept(&self, recording: Recording) -> Result<(), SinkError> {
+    fn accept(&self, recording: Recording, lease: Lease) -> Result<(), SinkError> {
         let Self(hook) = self;
-        let Recording {
-            partial,
-            started_at: _,
-            ended_at: _,
-            bundle_id: _,
-            label: _,
-            sample_rate: _,
-            channels: _,
-            device_changes: _,
-            failed_device_changes: _,
-            verdict: _,
-            written: _,
-        } = &recording;
-
-        let Some(completed) = completed_path(partial) else {
-            return Err(SinkError::NotPartial(partial.clone()));
-        };
-        if let Err(source) = fs::rename(partial, &completed) {
-            return Err(SinkError::Rename {
-                path: partial.clone(),
-                source,
-            });
-        }
-
-        let completed = match remux::to_m4a(&completed, &remux::destination_for(&completed)) {
-            Ok(remux::Remuxed { path, packets }) => {
-                info!("{} carries {packets} packets", path.display());
-                if let Err(source) = fs::remove_file(&completed) {
-                    warn!("{} could not be removed: {source}", completed.display());
-                }
-                path
-            }
-            Err(error) => {
-                warn!("{} was kept as it is: {error}", completed.display());
-                completed
-            }
-        };
-
         let on_complete = hook.as_ref().map(|_| OnComplete::Pending);
-        let described =
-            match serde_json::to_vec_pretty(&sidecar(&recording, &completed, on_complete)) {
-                Ok(described) => described,
-                Err(source) => {
-                    return Err(SinkError::Describe {
-                        path: completed,
-                        source,
-                    });
-                }
-            };
-        let completed = completed.with_extension(SIDECAR_EXTENSION);
-        if let Err(source) = write_private(&completed, &described) {
-            return Err(SinkError::Sidecar {
-                path: completed,
-                source,
-            });
-        }
+        let completed = commit(&recording, &lease, on_complete)?;
+        drop(lease);
 
         let Some(hook) = hook else {
             return Ok(());
@@ -184,6 +133,131 @@ impl Sink for LocalFolder {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Audio {
+    M4a,
+    Adts,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Cleanup {
+    Finished,
+    Unfinished,
+}
+
+fn commit(
+    recording: &Recording,
+    lease: &Lease,
+    on_complete: Option<OnComplete>,
+) -> Result<PathBuf, SinkError> {
+    let partial = &recording.partial;
+    let Some((dir, stem)) = claimed(partial) else {
+        return Err(SinkError::NotPartial(partial.clone()));
+    };
+    let audio = promote(dir, stem)?;
+    publish(recording, (dir, stem), audio, lease, on_complete)
+}
+
+fn promote(dir: &Path, stem: &str) -> Result<Audio, SinkError> {
+    let source = partial_path(dir, stem);
+    let m4a = audio_path(dir, stem, Audio::M4a);
+    let remuxing = m4a_partial_path(dir, stem);
+    match remux::to_m4a(&source, &remuxing) {
+        Ok(Remuxed { path, packets }) => {
+            rename(&path, &m4a)?;
+            info!("{} carries {packets} packets", m4a.display());
+            Ok(Audio::M4a)
+        }
+        Err(error) => {
+            remove(&remuxing);
+            if is_regular_file(&source) && is_regular_file(&m4a) {
+                remove(&m4a);
+            }
+            let adts = audio_path(dir, stem, Audio::Adts);
+            rename(&source, &adts)?;
+            warn!("{} was kept as it is: {error}", adts.display());
+            Ok(Audio::Adts)
+        }
+    }
+}
+
+fn publish(
+    recording: &Recording,
+    (dir, stem): (&Path, &str),
+    audio: Audio,
+    lease: &Lease,
+    on_complete: Option<OnComplete>,
+) -> Result<PathBuf, SinkError> {
+    let completed = audio_path(dir, stem, audio);
+    let described = match serde_json::to_vec_pretty(&sidecar(recording, &completed, on_complete)) {
+        Ok(described) => described,
+        Err(source) => {
+            return Err(SinkError::Describe {
+                path: completed,
+                source,
+            });
+        }
+    };
+    let staged = staged_path(dir, stem);
+    if let Err(source) = write_private(&staged, &described) {
+        return Err(SinkError::Sidecar {
+            path: staged,
+            source,
+        });
+    }
+    let sidecar = dir.join(format!("{stem}.{SIDECAR_EXTENSION}"));
+    rename(&staged, &sidecar)?;
+
+    match clean(dir, stem, audio, lease) {
+        Cleanup::Finished => {}
+        Cleanup::Unfinished => warn!(
+            "{} is complete, but what it was made from could not all be removed",
+            sidecar.display()
+        ),
+    }
+    Ok(sidecar)
+}
+
+fn clean(dir: &Path, stem: &str, audio: Audio, lease: &Lease) -> Cleanup {
+    let mut leftovers = vec![m4a_partial_path(dir, stem), staged_path(dir, stem)];
+    match audio {
+        Audio::M4a => leftovers.push(partial_path(dir, stem)),
+        Audio::Adts => {}
+    }
+    let mut cleanup = Cleanup::Finished;
+    for leftover in leftovers {
+        match remove(&leftover) {
+            Removal::Gone => {}
+            Removal::Left => cleanup = Cleanup::Unfinished,
+        }
+    }
+    match cleanup {
+        Cleanup::Finished => {}
+        Cleanup::Unfinished => return Cleanup::Unfinished,
+    }
+    match lease {
+        Lease::Held { _record: _, path } => match remove(path) {
+            Removal::Gone => Cleanup::Finished,
+            Removal::Left => Cleanup::Unfinished,
+        },
+        Lease::Absent => Cleanup::Finished,
+    }
+}
+
+fn rename(from: &Path, to: &Path) -> Result<(), SinkError> {
+    fs::rename(from, to).map_err(|source| SinkError::Rename {
+        path: from.to_path_buf(),
+        source,
+    })
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    metadata.is_file()
 }
 
 /// OnComplete is how far the completion hook has got with the recording beside it.
@@ -373,12 +447,19 @@ fn lacks_flock(failure: &io::Error) -> bool {
     code == libc::ENOTSUP || code == libc::EOPNOTSUPP
 }
 
-fn remove(path: &Path) {
+enum Removal {
+    Gone,
+    Left,
+}
+
+fn remove(path: &Path) -> Removal {
     if let Err(failure) = fs::remove_file(path)
         && failure.kind() != io::ErrorKind::NotFound
     {
         warn!("{} could not be removed: {failure}", path.display());
+        return Removal::Left;
     }
+    Removal::Gone
 }
 
 fn start_record_path(dir: &Path, stem: &str) -> PathBuf {
@@ -387,6 +468,22 @@ fn start_record_path(dir: &Path, stem: &str) -> PathBuf {
 
 fn partial_path(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!("{stem}.{AUDIO_EXTENSION}.{PARTIAL_EXTENSION}"))
+}
+
+fn m4a_partial_path(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!("{stem}.{M4A_EXTENSION}.{PARTIAL_EXTENSION}"))
+}
+
+fn staged_path(dir: &Path, stem: &str) -> PathBuf {
+    dir.join(format!("{stem}.{SIDECAR_EXTENSION}.{STAGED_EXTENSION}"))
+}
+
+fn audio_path(dir: &Path, stem: &str, audio: Audio) -> PathBuf {
+    let extension = match audio {
+        Audio::M4a => M4A_EXTENSION,
+        Audio::Adts => AUDIO_EXTENSION,
+    };
+    dir.join(format!("{stem}.{extension}"))
 }
 
 /// write_private replaces `path` with `contents`, readable by the user who recorded it and nobody else.
@@ -423,13 +520,14 @@ fn finished(dir: &Path, stem: &str) -> bool {
     found
 }
 
-fn completed_path(partial: &Path) -> Option<PathBuf> {
+fn claimed(partial: &Path) -> Option<(&Path, &str)> {
+    let dir = partial.parent()?;
     let name = partial.file_name()?.to_str()?;
-    let name = name.strip_suffix(&format!(".{PARTIAL_EXTENSION}"))?;
-    if name.is_empty() {
+    let stem = name.strip_suffix(&format!(".{AUDIO_EXTENSION}.{PARTIAL_EXTENSION}"))?;
+    if stem.is_empty() {
         return None;
     }
-    Some(partial.with_file_name(name))
+    Some((dir, stem))
 }
 
 #[cfg(test)]
@@ -911,7 +1009,7 @@ mod tests {
         fs::write(&partial, b"adts").expect("write the partial file");
 
         LocalFolder::new(None)
-            .accept(recording(partial.clone()))
+            .accept(recording(partial.clone()), Lease::Absent)
             .expect("accept the recording");
 
         assert!(!partial.exists(), "the .partial suffix is gone");
@@ -949,7 +1047,7 @@ mod tests {
         encode(&partial);
 
         LocalFolder::new(None)
-            .accept(recording(partial))
+            .accept(recording(partial), Lease::Absent)
             .expect("accept the recording");
 
         let described = fs::read_to_string(dir.path().join(format!("{stem}.json")))
@@ -972,7 +1070,7 @@ mod tests {
 
         let (hook, delivered) = mpsc::channel();
         LocalFolder::new(Some(hook))
-            .accept(recording(partial))
+            .accept(recording(partial), Lease::Absent)
             .expect("accept the recording");
 
         let sidecar = dir.path().join(format!("{stem}.json"));
@@ -1002,7 +1100,7 @@ mod tests {
         let (hook, delivered) = mpsc::channel();
         drop(delivered);
         LocalFolder::new(Some(hook))
-            .accept(recording(partial))
+            .accept(recording(partial), Lease::Absent)
             .expect("a hook thread that ended must not lose the recording");
 
         assert!(dir.path().join(format!("{stem}.json")).exists());
@@ -1014,7 +1112,7 @@ mod tests {
         let completed = dir.path().join("2026-08-30T14-32-05-zoom.aac");
         fs::write(&completed, b"adts").expect("write the file");
         let failure = LocalFolder::new(None)
-            .accept(recording(completed.clone()))
+            .accept(recording(completed.clone()), Lease::Absent)
             .expect_err("a completed file is not an in-progress recording");
         match failure {
             SinkError::NotPartial(path) => assert_eq!(path, completed),
@@ -1029,7 +1127,7 @@ mod tests {
         let dir = TempDir::new();
         let partial = partial_path(dir.path(), "2026-08-30T14-32-05-zoom");
         let failure = LocalFolder::new(None)
-            .accept(recording(partial.clone()))
+            .accept(recording(partial.clone()), Lease::Absent)
             .expect_err("nothing to rename");
         match failure {
             SinkError::Rename { path, source: _ } => assert_eq!(path, partial),
@@ -1037,5 +1135,212 @@ mod tests {
             | SinkError::Describe { path: _, source: _ }
             | SinkError::Sidecar { path: _, source: _ } => panic!("{failure}"),
         }
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(dir).expect("the output directory") {
+            let entry = entry.expect("an entry");
+            names.push(entry.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        names
+    }
+
+    fn described(dir: &Path, stem: &str) -> serde_json::Value {
+        let described = fs::read(dir.join(format!("{stem}.json"))).expect("the sidecar");
+        serde_json::from_slice(&described).expect("valid sidecar json")
+    }
+
+    #[test]
+    fn a_normal_session_leaves_the_m4a_and_its_sidecar_and_nothing_else() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let (partial, lease) = claim(dir.path(), &stem);
+        encode(&partial);
+
+        LocalFolder::new(None)
+            .accept(recording(partial), lease)
+            .expect("accept the recording");
+
+        assert_eq!(
+            names(dir.path()),
+            vec![format!("{stem}.json"), format!("{stem}.m4a")]
+        );
+    }
+
+    #[test]
+    fn the_sidecar_of_a_normal_session_is_byte_for_byte_what_it_was() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let (partial, lease) = claim(dir.path(), &stem);
+        encode(&partial);
+
+        LocalFolder::new(None)
+            .accept(recording(partial), lease)
+            .expect("accept the recording");
+
+        let offset = started_at().format("%:z");
+        let expected = format!(
+            r#"{{
+  "file": "2026-08-30T14-32-05-thebrowser.m4a",
+  "started_at": "2026-08-30T14:32:05{offset}",
+  "ended_at": "2026-08-30T15:02:35{offset}",
+  "duration_seconds": 1830,
+  "bundle_id": "company.thebrowser.browser.helper",
+  "label": "thebrowser",
+  "sample_rate": 24000,
+  "channels": 2,
+  "device_changes": 1,
+  "failed_device_changes": 0,
+  "silent": false,
+  "write_failed": false
+}}"#
+        );
+        let written =
+            fs::read_to_string(dir.path().join(format!("{stem}.json"))).expect("the sidecar");
+        assert_eq!(written, expected);
+    }
+
+    #[test]
+    fn a_source_the_remux_refuses_is_kept_as_adts_without_a_half_made_m4a() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let (partial, lease) = claim(dir.path(), &stem);
+        fs::write(&partial, b"adts").expect("write the partial file");
+
+        LocalFolder::new(None)
+            .accept(recording(partial), lease)
+            .expect("accept the recording");
+
+        assert_eq!(
+            names(dir.path()),
+            vec![format!("{stem}.aac"), format!("{stem}.json")]
+        );
+        assert_eq!(described(dir.path(), &stem)["file"], format!("{stem}.aac"));
+    }
+
+    #[test]
+    fn a_session_with_no_packets_is_kept_as_the_file_it_was() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let (partial, lease) = claim(dir.path(), &stem);
+        let formats = Formats::new();
+        let (_producer, consumer) = ring(16, 2048);
+        let writer = writer::spawn(
+            WriterSettings {
+                path: partial.clone(),
+                sample_rate: 24_000,
+                bit_rate: 96_000,
+            },
+            consumer,
+            formats,
+        );
+        let Finished { error, verdict: _ } = writer.finish();
+        assert_eq!(error, None);
+
+        LocalFolder::new(None)
+            .accept(recording(partial), lease)
+            .expect("accept the recording");
+
+        assert_eq!(
+            names(dir.path()),
+            vec![format!("{stem}.aac"), format!("{stem}.json")]
+        );
+        assert_eq!(described(dir.path(), &stem)["file"], format!("{stem}.aac"));
+    }
+
+    #[test]
+    fn a_cleanup_that_cannot_remove_the_source_keeps_the_start_record() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let (partial, lease) = claim(dir.path(), &stem);
+        fs::remove_file(&partial).expect("give the source name up");
+        fs::create_dir(&partial).expect("take the source name");
+        fs::write(partial.join("held"), b"x").expect("fill it");
+        dir.touch(&format!("{stem}.m4a"));
+        dir.touch(&format!("{stem}.json"));
+
+        assert_eq!(
+            clean(dir.path(), &stem, Audio::M4a, &lease),
+            Cleanup::Unfinished
+        );
+
+        assert!(dir.path().join(format!("{stem}.json")).exists());
+        assert!(start_record_path(dir.path(), &stem).exists());
+    }
+
+    #[test]
+    fn an_m4a_an_earlier_attempt_left_goes_when_the_remux_refuses_the_source() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let (partial, lease) = claim(dir.path(), &stem);
+        fs::write(&partial, b"adts").expect("write the partial file");
+        dir.touch(&format!("{stem}.m4a"));
+
+        LocalFolder::new(None)
+            .accept(recording(partial), lease)
+            .expect("accept the recording");
+
+        assert_eq!(
+            names(dir.path()),
+            vec![format!("{stem}.aac"), format!("{stem}.json")]
+        );
+        assert_eq!(described(dir.path(), &stem)["file"], format!("{stem}.aac"));
+    }
+
+    #[test]
+    fn a_missing_source_does_not_cost_an_m4a_already_promoted() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        dir.touch(&format!("{stem}.m4a"));
+
+        LocalFolder::new(None)
+            .accept(recording(partial_path(dir.path(), &stem)), Lease::Absent)
+            .expect_err("nothing to complete");
+
+        assert_eq!(names(dir.path()), vec![format!("{stem}.m4a")]);
+    }
+
+    #[test]
+    fn a_session_with_an_absent_lease_completes_too() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let partial = partial_path(dir.path(), &stem);
+        encode(&partial);
+
+        LocalFolder::new(None)
+            .accept(recording(partial), Lease::Absent)
+            .expect("accept the recording");
+
+        assert_eq!(
+            names(dir.path()),
+            vec![format!("{stem}.json"), format!("{stem}.m4a")]
+        );
+    }
+
+    #[test]
+    fn a_failure_before_the_commit_leaves_the_source_and_the_start_record() {
+        let dir = TempDir::new();
+        let stem = file_stem(started_at(), "thebrowser");
+        let (partial, lease) = claim(dir.path(), &stem);
+        encode(&partial);
+        fs::create_dir(staged_path(dir.path(), &stem)).expect("take the staged name");
+
+        let failure = LocalFolder::new(None)
+            .accept(recording(partial.clone()), lease)
+            .expect_err("a sidecar that cannot be staged is not committed");
+
+        match failure {
+            SinkError::Sidecar { path, source: _ } => {
+                assert_eq!(path, staged_path(dir.path(), &stem));
+            }
+            SinkError::NotPartial(_)
+            | SinkError::Rename { path: _, source: _ }
+            | SinkError::Describe { path: _, source: _ } => panic!("{failure}"),
+        }
+        assert!(partial.exists());
+        assert!(start_record_path(dir.path(), &stem).exists());
+        assert!(!dir.path().join(format!("{stem}.json")).exists());
     }
 }

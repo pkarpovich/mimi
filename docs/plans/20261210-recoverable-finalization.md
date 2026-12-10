@@ -284,20 +284,20 @@ Steps 3 and 4 have no time bound of their own: they wait for the endings already
 
 ### Task 3: The lease in `Sink::accept` and the commit order
 
-- [ ] change `Sink::accept` to take the lease; update `FakeSink`, the `hook` test that calls `accept`, and the `sink` tests
-- [ ] add the path helpers for `<stem>.m4a.partial` and `<stem>.json.staged`, and replace the body of `LocalFolder::accept` with the commit order, with the cleanup of step 3 as a function of its own
-- [ ] remove `remux::destination_for` and its tests: the commit order names the remux destination itself and nothing else calls it
-- [ ] remove the temporary start-record cleanup task 2 put into `finish_session`
-- [ ] write a test that a normal session leaves exactly `<stem>.m4a` and `<stem>.json`, and no `.partial` or `.staged` file
-- [ ] write a test that the sidecar bytes of a normal session equal a fixture written from today's format
-- [ ] write a test that a source the remux refuses ends as `<stem>.aac` with a sidecar naming it and no `<stem>.m4a.partial`
-- [ ] write a test that a session with zero packets keeps today's outcome
-- [ ] write a test that calls the cleanup function on a committed fixture whose source path is a non-empty directory: the sidecar and the start record stay, and the function reports the cleanup as unfinished
-- [ ] write a test that a source the remux refuses, with a `<stem>.m4a` left by an earlier attempt, ends with `<stem>.aac` alone and a sidecar naming it
-- [ ] write a test that a session with an absent lease completes to `<stem>.m4a` and `<stem>.json`
-- [ ] write a test that a failure before the commit point (the staged name taken by a directory) returns an error and leaves the source and the start record in place
-- [ ] verify the existing end-to-end test of the sink and the hook is still green
-- [ ] run `mise run check` and the per-task gate - must pass before task 4
+- [x] change `Sink::accept` to take the lease; update `FakeSink`, the `hook` test that calls `accept`, and the `sink` tests
+- [x] add the path helpers for `<stem>.m4a.partial` and `<stem>.json.staged`, and replace the body of `LocalFolder::accept` with the commit order, with the cleanup of step 3 as a function of its own
+- [x] remove `remux::destination_for` and its tests: the commit order names the remux destination itself and nothing else calls it
+- [x] remove the temporary start-record cleanup task 2 put into `finish_session`
+- [x] write a test that a normal session leaves exactly `<stem>.m4a` and `<stem>.json`, and no `.partial` or `.staged` file
+- [x] write a test that the sidecar bytes of a normal session equal a fixture written from today's format
+- [x] write a test that a source the remux refuses ends as `<stem>.aac` with a sidecar naming it and no `<stem>.m4a.partial`
+- [x] write a test that a session with zero packets keeps today's outcome
+- [x] write a test that calls the cleanup function on a committed fixture whose source path is a non-empty directory: the sidecar and the start record stay, and the function reports the cleanup as unfinished
+- [x] write a test that a source the remux refuses, with a `<stem>.m4a` left by an earlier attempt, ends with `<stem>.aac` alone and a sidecar naming it
+- [x] write a test that a session with an absent lease completes to `<stem>.m4a` and `<stem>.json`
+- [x] write a test that a failure before the commit point (the staged name taken by a directory) returns an error and leaves the source and the start record in place
+- [x] verify the existing end-to-end test of the sink and the hook is still green
+- [x] run `mise run check` and the per-task gate - must pass before task 4
 
 ### Task 4: Recovery
 

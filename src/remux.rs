@@ -114,11 +114,6 @@ fn carried_over(expected: u64, written: u64) -> Result<(), RemuxError> {
 /// M4A_EXTENSION is what a remuxed recording is named with.
 pub const M4A_EXTENSION: &str = "m4a";
 
-/// destination_for names the m4a that replaces a recording, keeping everything but the extension.
-pub fn destination_for(source: &Path) -> PathBuf {
-    source.with_extension(M4A_EXTENSION)
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -250,26 +245,10 @@ mod tests {
     }
 
     #[test]
-    fn the_destination_keeps_the_name_and_changes_the_extension() {
-        assert_eq!(
-            destination_for(Path::new("/r/2026-08-31T10-01-23-thebrowser.aac")),
-            Path::new("/r/2026-08-31T10-01-23-thebrowser.m4a")
-        );
-    }
-
-    #[test]
-    fn a_partial_file_becomes_an_m4a_too() {
-        assert_eq!(
-            destination_for(Path::new("/r/session.aac.partial")),
-            Path::new("/r/session.aac.m4a")
-        );
-    }
-
-    #[test]
     fn a_missing_source_is_an_open_error_rather_than_a_panic() {
         let missing = std::env::temp_dir().join("mimi-remux-missing.aac");
         let _ = std::fs::remove_file(&missing);
-        let destination = destination_for(&missing);
+        let destination = missing.with_extension(M4A_EXTENSION);
         let error = to_m4a(&missing, &destination).expect_err("a missing source cannot be remuxed");
         match error {
             RemuxError::Open { .. } => {}

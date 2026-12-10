@@ -711,7 +711,7 @@ mod tests {
     use super::*;
     use crate::activity::BundleId;
     use crate::capture::Verdict;
-    use crate::sink::{LocalFolder, Recording, Sink, file_stem};
+    use crate::sink::{Lease, LocalFolder, Recording, Sink, file_stem};
     use crate::writer::Written;
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -1379,20 +1379,21 @@ mod tests {
         fs::write(&partial, b"adts").expect("write the partial file");
 
         let (sender, sidecars) = mpsc::channel();
+        let recording = Recording {
+            partial,
+            started_at: delivered_at(),
+            ended_at: delivered_at() + chrono::Duration::seconds(1830),
+            bundle_id: BundleId::new("company.thebrowser.browser.helper"),
+            label: "thebrowser".to_owned(),
+            sample_rate: 24_000,
+            channels: 2,
+            device_changes: 1,
+            failed_device_changes: 0,
+            verdict: Verdict::AudioPresent,
+            written: Written::Whole,
+        };
         LocalFolder::new(Some(sender))
-            .accept(Recording {
-                partial,
-                started_at: delivered_at(),
-                ended_at: delivered_at() + chrono::Duration::seconds(1830),
-                bundle_id: BundleId::new("company.thebrowser.browser.helper"),
-                label: "thebrowser".to_owned(),
-                sample_rate: 24_000,
-                channels: 2,
-                device_changes: 1,
-                failed_device_changes: 0,
-                verdict: Verdict::AudioPresent,
-                written: Written::Whole,
-            })
+            .accept(recording, Lease::Absent)
             .expect("accept the recording");
 
         let sidecar = sidecars

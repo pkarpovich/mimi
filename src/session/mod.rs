@@ -334,8 +334,7 @@ fn finish_session(
         verdict,
         written,
     };
-    let Err(failure) = sink.accept(recording) else {
-        lease.discard();
+    let Err(failure) = sink.accept(recording, lease) else {
         info!("session ended after {succeeded} rebuilds and {failed} exhausted ones");
         return;
     };
@@ -540,7 +539,7 @@ mod tests {
     }
 
     impl Sink for FakeSink {
-        fn accept(&self, recording: Recording) -> Result<(), SinkError> {
+        fn accept(&self, recording: Recording, _lease: Lease) -> Result<(), SinkError> {
             let Self(accepted) = self;
             accepted
                 .lock()
