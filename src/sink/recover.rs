@@ -431,7 +431,7 @@ mod tests {
     use crate::sink::tests::{
         TempDir, claim, described, encode, names, recording, start_record, started_at,
     };
-    use crate::sink::{CompletionHook, Sink, SinkError, file_stem, open_leased, reserve};
+    use crate::sink::{CompletionHook, Locks, Sink, SinkError, file_stem, open_leased, reserve};
 
     fn interrupted() -> Interrupted {
         Interrupted {
@@ -638,8 +638,14 @@ mod tests {
                 hook: then,
                 ..start_record()
             };
-            let (partial, lease) =
-                reserve(dir.path(), stem.clone(), &record, open_leased).expect("reserve the stem");
+            let (partial, lease) = reserve(
+                dir.path(),
+                stem.clone(),
+                &record,
+                &mut Locks::Assumed,
+                open_leased,
+            )
+            .expect("reserve the stem");
             drop(lease);
             encode(&partial);
             let (sender, delivered) = mpsc::channel();

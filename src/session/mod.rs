@@ -19,7 +19,7 @@ use crate::capture::{
     self, Capture, CaptureError, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Flow, Rebuilds, Verdict,
 };
 use crate::config::BundlePrefix;
-use crate::sink::{self, CompletionHook, Lease, Origin, Recording, Sink, StartRecord};
+use crate::sink::{self, CompletionHook, Lease, Locks, Origin, Recording, Sink, StartRecord};
 use crate::writer::{self, CHANNELS, Finished, Writer, WriterSettings, Written};
 
 const IDLE_TICK: Duration = Duration::from_millis(200);
@@ -114,6 +114,7 @@ struct Output {
     sample_rate: u32,
     bit_rate: u32,
     completion_hook: CompletionHook,
+    locks: Locks,
 }
 
 enum Recovery {
@@ -139,11 +140,12 @@ pub fn run(
         grace,
         completion_hook,
     } = settings;
-    let output = Output {
+    let mut output = Output {
         dir: output_dir,
         sample_rate,
         bit_rate,
         completion_hook,
+        locks: Locks::Assumed,
     };
     let mut decider = Decider::new(prefixes, grace);
     let mut devices = devices;
@@ -166,7 +168,7 @@ pub fn run(
         for command in decider.observe(&event, now) {
             match command {
                 SessionCommand::Start(start) => {
-                    session = start_session(capture, &devices, &output, start.clone());
+                    session = start_session(capture, &devices, &mut output, start.clone());
                     recovery = match &session {
                         Some(_) => Recovery::None,
                         None => Recovery::Start(start),
@@ -198,7 +200,7 @@ pub fn run(
 
         if now >= recover_at {
             recover_at = now + RECOVERY;
-            recover(capture, &devices, &output, &mut session, &mut recovery);
+            recover(capture, &devices, &mut output, &mut session, &mut recovery);
         }
     }
 
@@ -208,7 +210,7 @@ pub fn run(
 fn start_session(
     capture: &mut impl Capture,
     devices: &Devices,
-    output: &Output,
+    output: &mut Output,
     start: SessionStart,
 ) -> Option<Session> {
     let SessionStart { bundle_id, label } = start;
@@ -217,11 +219,12 @@ fn start_session(
         sample_rate,
         bit_rate,
         completion_hook,
+        locks,
     } = output;
     let created = fs::DirBuilder::new()
         .recursive(true)
         .mode(sink::RECORDINGS_DIR_MODE)
-        .create(dir);
+        .create(&dir);
     if let Err(failure) = created {
         error!("{} is not usable: {failure}", dir.display());
         return None;
@@ -237,7 +240,7 @@ fn start_session(
         hook: *completion_hook,
     };
     let stem = sink::file_stem(started_at, &label);
-    let (partial, lease) = match sink::reserve(dir, stem, &record, sink::open_leased) {
+    let (partial, lease) = match sink::reserve(dir, stem, &record, locks, sink::open_leased) {
         Ok(reserved) => reserved,
         Err(failure) => {
             error!(
@@ -303,6 +306,7 @@ fn finish_session(
         sample_rate,
         bit_rate: _,
         completion_hook: _,
+        locks: _,
     } = output;
 
     capture.stop();
@@ -361,7 +365,7 @@ fn finish_session(
 fn recover(
     capture: &mut impl Capture,
     devices: &Devices,
-    output: &Output,
+    output: &mut Output,
     session: &mut Option<Session>,
     recovery: &mut Recovery,
 ) {

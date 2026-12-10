@@ -246,8 +246,14 @@ mod tests {
         let (release, gate) = mpsc::channel();
         let deferred = Deferred::spawn(PanickingSink { gate });
         for stem in ["first", "second"] {
-            let (partial, lease) =
-                sink::reserve(path, stem.to_owned(), &record, sink::open_leased).expect("reserve");
+            let (partial, lease) = sink::reserve(
+                path,
+                stem.to_owned(),
+                &record,
+                &mut sink::Locks::Assumed,
+                sink::open_leased,
+            )
+            .expect("reserve");
             deferred
                 .accept(recording(partial, stem), lease)
                 .expect("an ending is always taken");
@@ -276,8 +282,14 @@ mod tests {
             hook: CompletionHook::Absent,
         };
         let stem = "2026-08-30T14-32-05-zoom".to_owned();
-        let (partial, lease) =
-            sink::reserve(path, stem.clone(), &record, sink::open_leased).expect("reserve");
+        let (partial, lease) = sink::reserve(
+            path,
+            stem.clone(),
+            &record,
+            &mut sink::Locks::Assumed,
+            sink::open_leased,
+        )
+        .expect("reserve");
         let start_record = path.join(format!("{stem}.json.partial"));
         let (endings, queued) = mpsc::channel();
         drop(queued);

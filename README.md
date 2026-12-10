@@ -93,7 +93,7 @@ Recovery cannot restore what only the dead process knew:
 
 A recovered recording is handed to the completion hook only when a hook was configured both when the session started and when it is recovered.
 
-An `*.aac.partial` without a start record is left alone, and the log names it at every start: nothing proves that no recorder is writing it. Such a file comes from an older version, from a volume without file locks, or from a crash in the instant the name was being claimed. Removing it is your decision. On a volume without file locks (some network shares) sessions are recorded as usual, but they cannot be recovered after a crash, and the log says so. Each attempt to start a session there, a retried one included, leaves an empty `.json.partial` behind. mimi never removes it: removing it is your decision.
+An `*.aac.partial` without a start record is left alone, and the log names it at every start: nothing proves that no recorder is writing it. Such a file comes from an older version, from a volume without file locks, or from a crash in the instant the name was being claimed. Removing it is your decision. On a volume without file locks (some network shares) sessions are recorded as usual, but they cannot be recovered after a crash, and the log says so. The first session after a daemon start leaves an empty `.json.partial` behind. mimi never removes it: removing it is your decision.
 
 A stopping daemon completes the sessions that have already ended, and the one interrupted session recovery is working on, before it exits. Recovery starts no further session after the stop. Whatever a kill cuts short is completed at the next start.
 

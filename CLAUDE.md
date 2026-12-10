@@ -114,7 +114,7 @@ Microphone and system audio stay separate concepts from the IOProc all the way t
 
 The lock is on a file mimi alone opens, not on the audio: the writer reopens the audio path through `ExtAudioFile`, and whether AudioToolbox takes a lock of its own is unknown. It is one lock per session, not one per directory, because a directory lock would make a session start wait for a recovery.
 
-On a file system without `flock` (`ENOTSUP`, `EOPNOTSUPP`) the session still records, with no lease and no recovery. The failed open leaves an empty `.json.partial` behind: recovery passes over it in silence, and a filled source beside it is reported as unclaimed. A record written without a held lock would look abandoned to a recorder that can lock it. Nothing is unlinked after the failed open: an error from `open` is no proof of owning what the path names by then.
+On a file system without `flock` (`ENOTSUP`, `EOPNOTSUPP`) the session still records, with no lease and no recovery. The failed open leaves an empty `.json.partial` behind: recovery passes over it in silence, and a filled source beside it is reported as unclaimed. The first such failure is remembered in `Locks` for the life of the process and no start record is opened again, because capture retries every `RECOVERY` seconds and each retry would add another file. A record written without a held lock would look abandoned to a recorder that can lock it. Nothing is unlinked after the failed open: an error from `open` is no proof of owning what the path names by then.
 
 ## The sidecar rename is the commit point
 

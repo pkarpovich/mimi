@@ -442,36 +442,54 @@ pub fn open_leased(path: &Path) -> Result<File, io::Error> {
         .open(path)
 }
 
+/// Locks is what reservations have learned so far about the file system of the output directory.
+pub enum Locks {
+    Assumed,
+    Missing,
+}
+
 /// reserve claims the first stem in `dir` no other recording has taken, and leases it.
 pub fn reserve(
     dir: &Path,
     stem: String,
     record: &StartRecord,
+    locks: &mut Locks,
     open: impl Fn(&Path) -> Result<File, io::Error>,
 ) -> Result<(PathBuf, Lease), io::Error> {
     let described = serde_json::to_vec_pretty(record)?;
     let mut candidate = stem.clone();
     let mut suffix: u32 = 2;
     loop {
-        let path = start_record_path(dir, &candidate);
-        match open(&path) {
-            Ok(file) => {
-                // The name exists before the lock on it does, so a recovery can take the still
-                // empty record in between and unlink it, leaving this lease on a nameless file.
-                if file.metadata()?.nlink() > 0
-                    && let Some(partial) = claim_leased(dir, &candidate, &file, &path, &described)?
-                {
-                    return Ok((
-                        partial,
-                        Lease::Held {
-                            _record: Locked(file),
-                            path,
-                        },
-                    ));
+        match locks {
+            Locks::Assumed => {
+                let path = start_record_path(dir, &candidate);
+                match open(&path) {
+                    Ok(file) => {
+                        // The name exists before the lock on it does, so a recovery can take the
+                        // still empty record in between and unlink it, leaving this lease on a
+                        // nameless file.
+                        if file.metadata()?.nlink() > 0
+                            && let Some(partial) =
+                                claim_leased(dir, &candidate, &file, &path, &described)?
+                        {
+                            return Ok((
+                                partial,
+                                Lease::Held {
+                                    _record: Locked(file),
+                                    path,
+                                },
+                            ));
+                        }
+                    }
+                    Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(failure) if lacks_flock(&failure) => {
+                        *locks = Locks::Missing;
+                        continue;
+                    }
+                    Err(failure) => return Err(failure),
                 }
             }
-            Err(failure) if failure.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(failure) if lacks_flock(&failure) => {
+            Locks::Missing => {
                 if let Some(partial) = claim_audio(dir, &candidate)? {
                     warn!(
                         "{} has no file locks, so this session cannot be recovered after a crash",
@@ -480,7 +498,6 @@ pub fn reserve(
                     return Ok((partial, Lease::Absent));
                 }
             }
-            Err(failure) => return Err(failure),
         }
         candidate = format!("{stem}-{suffix}");
         suffix += 1;
@@ -739,7 +756,14 @@ mod tests {
     }
 
     pub(super) fn claim(dir: &Path, stem: &str) -> (PathBuf, Lease) {
-        reserve(dir, stem.to_owned(), &start_record(), open_leased).expect("reserve the stem")
+        reserve(
+            dir,
+            stem.to_owned(),
+            &start_record(),
+            &mut Locks::Assumed,
+            open_leased,
+        )
+        .expect("reserve the stem")
     }
 
     fn unsupported(path: &Path) -> Result<File, io::Error> {
@@ -889,13 +913,19 @@ mod tests {
         let stem = file_stem(started_at(), "zoom");
         let taken = start_record_path(dir.path(), &stem);
 
-        let (reserved, _lease) = reserve(dir.path(), stem.clone(), &start_record(), |path| {
-            let file = open_leased(path)?;
-            if path == taken {
-                fs::remove_file(path)?;
-            }
-            Ok(file)
-        })
+        let (reserved, _lease) = reserve(
+            dir.path(),
+            stem.clone(),
+            &start_record(),
+            &mut Locks::Assumed,
+            |path| {
+                let file = open_leased(path)?;
+                if path == taken {
+                    fs::remove_file(path)?;
+                }
+                Ok(file)
+            },
+        )
         .expect("reserve the next stem");
 
         assert_eq!(reserved, partial_path(dir.path(), &format!("{stem}-2")));
@@ -966,10 +996,16 @@ mod tests {
         let dir = TempDir::new();
         let stem = file_stem(started_at(), "zoom");
 
-        reserve(dir.path(), stem.clone(), &start_record(), |path| {
-            File::create_new(path)?;
-            File::open(path)
-        })
+        reserve(
+            dir.path(),
+            stem.clone(),
+            &start_record(),
+            &mut Locks::Assumed,
+            |path| {
+                File::create_new(path)?;
+                File::open(path)
+            },
+        )
         .expect_err("a record opened for reading takes no contents");
 
         assert!(!partial_path(dir.path(), &stem).exists());
@@ -1014,15 +1050,21 @@ mod tests {
         let dir = TempDir::new();
         let stem = file_stem(started_at(), "zoom");
 
-        let failure = reserve(dir.path(), stem.clone(), &start_record(), |path| {
-            let file = open_leased(path)?;
-            let denied = Command::new("chmod")
-                .args(["+a", "everyone deny add_file"])
-                .arg(dir.path())
-                .status()?;
-            assert!(denied.success());
-            Ok(file)
-        })
+        let failure = reserve(
+            dir.path(),
+            stem.clone(),
+            &start_record(),
+            &mut Locks::Assumed,
+            |path| {
+                let file = open_leased(path)?;
+                let denied = Command::new("chmod")
+                    .args(["+a", "everyone deny add_file"])
+                    .arg(dir.path())
+                    .status()?;
+                assert!(denied.success());
+                Ok(file)
+            },
+        )
         .expect_err("no audio file can be created");
 
         assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
@@ -1049,10 +1091,24 @@ mod tests {
         let dir = TempDir::new();
         let stem = file_stem(started_at(), "zoom");
 
-        let (first, first_lease) =
-            reserve(dir.path(), stem.clone(), &start_record(), unsupported).expect("the first");
-        let (second, second_lease) =
-            reserve(dir.path(), stem.clone(), &start_record(), unsupported).expect("the second");
+        let mut locks = Locks::Assumed;
+
+        let (first, first_lease) = reserve(
+            dir.path(),
+            stem.clone(),
+            &start_record(),
+            &mut locks,
+            unsupported,
+        )
+        .expect("the first");
+        let (second, second_lease) = reserve(
+            dir.path(),
+            stem.clone(),
+            &start_record(),
+            &mut locks,
+            unsupported,
+        )
+        .expect("the second");
 
         assert_eq!(first, partial_path(dir.path(), &stem));
         assert_eq!(second, partial_path(dir.path(), &format!("{stem}-2")));
@@ -1062,13 +1118,15 @@ mod tests {
                 Lease::Held { _record: _, path } => panic!("{} is leased", path.display()),
             }
         }
-        for stem in [stem.clone(), format!("{stem}-2")] {
-            assert_eq!(
-                fs::read(start_record_path(dir.path(), &stem)).expect("left where it was"),
-                b"",
-                "what the failed open left is neither written nor unlinked"
-            );
-        }
+        assert_eq!(
+            fs::read(start_record_path(dir.path(), &stem)).expect("left where it was"),
+            b"",
+            "what the failed open left is neither written nor unlinked"
+        );
+        assert!(
+            !start_record_path(dir.path(), &format!("{stem}-2")).exists(),
+            "a file system known to lack locks is not asked again"
+        );
     }
 
     #[test]
