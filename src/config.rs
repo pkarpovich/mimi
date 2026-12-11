@@ -44,6 +44,13 @@ impl BundlePrefix {
     }
 }
 
+/// LiveTranscript is whether a session gets a transcript that grows while the meeting runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTranscript {
+    Off,
+    On,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub output_dir: PathBuf,
@@ -54,6 +61,7 @@ pub struct Config {
     pub poll_interval_ms: u32,
     pub on_complete: Option<String>,
     pub on_complete_timeout_seconds: u32,
+    pub live_transcript: LiveTranscript,
 }
 
 #[derive(Debug, Error)]
@@ -93,6 +101,7 @@ struct ConfigFile {
     poll_interval_ms: Option<i64>,
     on_complete: Option<String>,
     on_complete_timeout_seconds: Option<i64>,
+    live_transcript: Option<bool>,
 }
 
 /// path is where the configuration file lives under a home directory.
@@ -132,6 +141,7 @@ fn from_toml(contents: &str, home: &Path) -> Result<Config, ConfigError> {
         poll_interval_ms,
         on_complete,
         on_complete_timeout_seconds,
+        live_transcript,
     } = file;
 
     let output_dir = match output_dir {
@@ -171,6 +181,11 @@ fn from_toml(contents: &str, home: &Path) -> Result<Config, ConfigError> {
         None => None,
     };
 
+    let live_transcript = match live_transcript {
+        Some(true) => LiveTranscript::On,
+        Some(false) | None => LiveTranscript::Off,
+    };
+
     Ok(Config {
         output_dir,
         meeting_bundle_prefixes,
@@ -192,6 +207,7 @@ fn from_toml(contents: &str, home: &Path) -> Result<Config, ConfigError> {
             on_complete_timeout_seconds,
             DEFAULT_ON_COMPLETE_TIMEOUT_SECONDS,
         )?,
+        live_transcript,
     })
 }
 
@@ -273,6 +289,7 @@ impl fmt::Display for Config {
             poll_interval_ms,
             on_complete,
             on_complete_timeout_seconds,
+            live_transcript,
         } = self;
         writeln!(f, "output_dir = {:?}", output_dir.display().to_string())?;
         write!(f, "meeting_bundle_prefixes = [")?;
@@ -289,10 +306,15 @@ impl fmt::Display for Config {
         if let Some(command) = on_complete {
             writeln!(f, "on_complete = {command:?}")?;
         }
-        write!(
+        writeln!(
             f,
             "on_complete_timeout_seconds = {on_complete_timeout_seconds}"
-        )
+        )?;
+        let live_transcript = match live_transcript {
+            LiveTranscript::Off => false,
+            LiveTranscript::On => true,
+        };
+        write!(f, "live_transcript = {live_transcript}")
     }
 }
 
@@ -356,6 +378,7 @@ mod tests {
             poll_interval_ms,
             on_complete,
             on_complete_timeout_seconds,
+            live_transcript,
         } = config;
         assert_eq!(output_dir, home.path().join("Recordings/mimi"));
         assert_eq!(
@@ -374,6 +397,7 @@ mod tests {
         assert_eq!(poll_interval_ms, 1_000);
         assert_eq!(on_complete, None);
         assert_eq!(on_complete_timeout_seconds, 120);
+        assert_eq!(live_transcript, LiveTranscript::Off);
     }
 
     #[test]
@@ -389,6 +413,7 @@ stop_grace_seconds = 30
 poll_interval_ms = 500
 on_complete = "/usr/local/bin/publish"
 on_complete_timeout_seconds = 45
+live_transcript = true
 "#,
         );
         let config = load(home.path()).expect("full file");
@@ -403,6 +428,7 @@ on_complete_timeout_seconds = 45
                 poll_interval_ms: 500,
                 on_complete: Some("/usr/local/bin/publish".to_owned()),
                 on_complete_timeout_seconds: 45,
+                live_transcript: LiveTranscript::On,
             }
         );
     }
@@ -754,5 +780,45 @@ on_complete_timeout_seconds = 45
         .to_string();
         assert!(printed.contains("on_complete = \"publish.sh\""));
         assert!(printed.contains("on_complete_timeout_seconds = 30"));
+    }
+
+    #[test]
+    fn the_live_transcript_follows_its_key() {
+        let home = Path::new("/Users/tester");
+        let cases = [
+            ("", LiveTranscript::Off, "live_transcript = false"),
+            (
+                "live_transcript = false\n",
+                LiveTranscript::Off,
+                "live_transcript = false",
+            ),
+            (
+                "live_transcript = true\n",
+                LiveTranscript::On,
+                "live_transcript = true",
+            ),
+        ];
+        for (contents, expected, line) in cases {
+            let config = from_toml(contents, home).expect(contents);
+            assert_eq!(config.live_transcript, expected, "{contents}");
+            assert!(config.to_string().ends_with(line), "{contents}");
+        }
+    }
+
+    #[test]
+    fn a_live_transcript_that_is_not_a_boolean_is_a_parse_error() {
+        let home = Path::new("/Users/tester");
+        let error = from_toml("live_transcript = \"yes\"\n", home).expect_err("wrong type");
+        match error {
+            ConfigError::Parse(_) => {}
+            ConfigError::Read { .. }
+            | ConfigError::NotPositive { .. }
+            | ConfigError::TooLarge { .. }
+            | ConfigError::Unsupported { .. }
+            | ConfigError::NoBundlePrefixes
+            | ConfigError::BlankBundlePrefix
+            | ConfigError::EmptyOutputDir
+            | ConfigError::BlankOnComplete => panic!("expected a parse error, got {error}"),
+        }
     }
 }

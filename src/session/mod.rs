@@ -3,23 +3,24 @@ mod decide;
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, SecondsFormat};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
+use speech_host::Tee;
 use tracing::{error, info, warn};
 
 use crate::activity::{ActivityEvent, BundleId, Devices};
 use crate::capture::{
-    self, Capture, CaptureError, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Rebuilds, Verdict,
+    self, Capture, CaptureError, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Flow, Rebuilds, Verdict,
 };
 use crate::config::BundlePrefix;
-use crate::sink::{self, Recording, Sink};
+use crate::sink::{self, CompletionHook, Lease, Locks, Origin, Recording, Sink, StartRecord};
 use crate::tracks::{TrackSession, Tracking};
 use crate::writer::{self, CHANNELS, Finished, Writer, WriterSettings, Written};
 
@@ -30,6 +31,19 @@ pub const RECOVERY: Duration = Duration::from_secs(2);
 
 pub use decide::{Decider, SessionCommand, SessionStart};
 
+/// Transcripts is where a session gets the writer's end of its live transcript.
+pub trait Transcripts {
+    /// begin starts the transcript of the recording at `partial` without blocking, if it gets one.
+    fn begin(&mut self, partial: &Path, started_at: &str) -> Option<Tee>;
+}
+
+impl<T: Transcripts> Transcripts for Option<T> {
+    fn begin(&mut self, partial: &Path, started_at: &str) -> Option<Tee> {
+        let transcripts = self.as_mut()?;
+        transcripts.begin(partial, started_at)
+    }
+}
+
 /// Settings is what the run loop needs from configuration to record a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -38,6 +52,7 @@ pub struct Settings {
     pub sample_rate: u32,
     pub bit_rate: u32,
     pub grace: Duration,
+    pub completion_hook: CompletionHook,
 }
 
 /// Shutdown is what the signal handlers and the executable watch raise; the run loop reads it
@@ -90,7 +105,7 @@ impl Shutdown {
         after_session.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    /// request raises the flag SIGINT and SIGTERM raise, so whatever watches it stops now.
     pub fn request(&self) {
         let Self {
             now,
@@ -102,6 +117,7 @@ impl Shutdown {
 
 struct Session {
     partial: PathBuf,
+    lease: Lease,
     started_at: DateTime<Local>,
     bundle_id: BundleId,
     label: String,
@@ -112,6 +128,8 @@ struct Output {
     dir: PathBuf,
     sample_rate: u32,
     bit_rate: u32,
+    completion_hook: CompletionHook,
+    locks: Locks,
 }
 
 enum Recovery {
@@ -120,27 +138,40 @@ enum Recovery {
     Rebuild,
 }
 
+/// Alongside is what a session starts beside its recording: participant tracks and a transcript.
+pub struct Alongside<'a, K, T> {
+    pub tracks: &'a K,
+    pub transcripts: &'a mut T,
+}
+
 /// run drives sessions until the events end or a shutdown is requested.
-pub fn run(
+pub fn run<K: Tracking, T: Transcripts>(
     settings: Settings,
     devices: Devices,
     capture: &mut impl Capture,
     sink: &impl Sink,
-    tracks: &impl Tracking,
+    alongside: Alongside<'_, K, T>,
     events: Receiver<ActivityEvent>,
     shutdown: &Shutdown,
 ) {
+    let Alongside {
+        tracks,
+        transcripts,
+    } = alongside;
     let Settings {
         output_dir,
         prefixes,
         sample_rate,
         bit_rate,
         grace,
+        completion_hook,
     } = settings;
-    let output = Output {
+    let mut output = Output {
         dir: output_dir,
         sample_rate,
         bit_rate,
+        completion_hook,
+        locks: Locks::Assumed,
     };
     let mut decider = Decider::new(prefixes, grace);
     let mut devices = devices;
@@ -163,7 +194,14 @@ pub fn run(
         for command in decider.observe(&event, now) {
             match command {
                 SessionCommand::Start(start) => {
-                    session = start_session(capture, tracks, &devices, &output, start.clone());
+                    session = start_session(
+                        capture,
+                        tracks,
+                        &devices,
+                        &mut output,
+                        transcripts,
+                        start.clone(),
+                    );
                     recovery = match &session {
                         Some(_) => Recovery::None,
                         None => Recovery::Start(start),
@@ -206,7 +244,8 @@ pub fn run(
                 capture,
                 tracks,
                 &devices,
-                &output,
+                &mut output,
+                transcripts,
                 &mut session,
                 &mut recovery,
             );
@@ -220,7 +259,8 @@ fn start_session(
     capture: &mut impl Capture,
     tracks: &impl Tracking,
     devices: &Devices,
-    output: &Output,
+    output: &mut Output,
+    transcripts: &mut impl Transcripts,
     start: SessionStart,
 ) -> Option<Session> {
     let SessionStart { bundle_id, label } = start;
@@ -228,19 +268,30 @@ fn start_session(
         dir,
         sample_rate,
         bit_rate,
+        completion_hook,
+        locks,
     } = output;
     let created = fs::DirBuilder::new()
         .recursive(true)
         .mode(sink::RECORDINGS_DIR_MODE)
-        .create(dir);
+        .create(&dir);
     if let Err(failure) = created {
         error!("{} is not usable: {failure}", dir.display());
         return None;
     }
 
     let started_at = Local::now();
-    let partial = match sink::reserve(dir, sink::file_stem(started_at, &label)) {
-        Ok(partial) => partial,
+    let record = StartRecord {
+        started_at: started_at.to_rfc3339_opts(SecondsFormat::Secs, false),
+        bundle_id: bundle_id.clone(),
+        label: label.clone(),
+        sample_rate: *sample_rate,
+        channels: CHANNELS,
+        hook: *completion_hook,
+    };
+    let stem = sink::file_stem(started_at, &label);
+    let (partial, lease) = match sink::reserve(dir, stem, &record, locks, sink::open_leased) {
+        Ok(reserved) => reserved,
         Err(failure) => {
             error!(
                 "no recording file could be created in {}: {failure}",
@@ -254,13 +305,16 @@ fn start_session(
     if let Err(failure) = capture.start(devices, producer) {
         error!("capture did not start: {failure}");
         let _ = fs::remove_file(&partial);
+        lease.discard();
         return None;
     }
+    let tee = transcripts.begin(&partial, &record.started_at);
     let writer = writer::spawn(
         WriterSettings {
             path: partial.clone(),
             sample_rate: *sample_rate,
             bit_rate: *bit_rate,
+            tee,
         },
         consumer,
         capture.formats(),
@@ -281,6 +335,7 @@ fn start_session(
     }
     Some(Session {
         partial,
+        lease,
         started_at,
         bundle_id,
         label,
@@ -300,6 +355,7 @@ fn finish_session(
     };
     let Session {
         partial,
+        lease,
         started_at,
         bundle_id,
         label,
@@ -309,11 +365,18 @@ fn finish_session(
         dir: _,
         sample_rate,
         bit_rate: _,
+        completion_hook: _,
+        locks: _,
     } = output;
 
     capture.stop();
     let Rebuilds { succeeded, failed } = capture.rebuilds();
-    let Finished { error, verdict } = writer.finish();
+    let Finished {
+        error,
+        verdict,
+        flow,
+        dropped_frames,
+    } = writer.finish();
     let written = match error {
         Some(failure) => {
             error!("writing {} failed: {failure}", partial.display());
@@ -326,6 +389,18 @@ fn finish_session(
         Verdict::Undecided => info!("{} was too short to judge for silence", partial.display()),
         Verdict::Silent => warn!("{} is digital silence", partial.display()),
     }
+    let Flow {
+        blocks,
+        dropped,
+        high_water,
+        largest_block,
+    } = flow;
+    info!(
+        "{}: {blocks} blocks, {dropped} dropped, at most {high_water} of {DEFAULT_SLOTS} slots \
+         occupied, the largest block {largest_block} of {DEFAULT_FRAMES_PER_BLOCK} frames, \
+         {dropped_frames} frames not handed to speech",
+        partial.display()
+    );
 
     let recording = Recording {
         partial,
@@ -339,9 +414,11 @@ fn finish_session(
         failed_device_changes: failed,
         verdict,
         written,
+        dropped_blocks: dropped,
+        origin: Origin::Session,
         participants: tracks.finish(),
     };
-    let Err(failure) = sink.accept(recording) else {
+    let Err(failure) = sink.accept(recording, lease) else {
         info!("session ended after {succeeded} rebuilds and {failed} exhausted ones");
         return;
     };
@@ -352,14 +429,16 @@ fn recover(
     capture: &mut impl Capture,
     tracks: &impl Tracking,
     devices: &Devices,
-    output: &Output,
+    output: &mut Output,
+    transcripts: &mut impl Transcripts,
     session: &mut Option<Session>,
     recovery: &mut Recovery,
 ) {
     match recovery {
         Recovery::None => {}
         Recovery::Start(start) => {
-            let Some(started) = start_session(capture, tracks, devices, output, start.clone())
+            let Some(started) =
+                start_session(capture, tracks, devices, output, transcripts, start.clone())
             else {
                 return;
             };
@@ -400,12 +479,17 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
+    use speech_host::{Ending, TEE_SLOTS, Taken, Tap, tee};
+
     use super::*;
     use crate::activity::poller::poll;
     use crate::activity::{
         ActivitySource, AudioProcess, DeviceSource, DeviceUid, InputState, OutputState,
     };
-    use crate::capture::{CaptureError, Formats, Producer, TrackKind};
+    use crate::capture::{BlockRef, CaptureError, Formats, Producer, TrackKind};
+    use crate::finish::Deferred;
+    use crate::macos::{self, Lock};
+    use crate::sink::LocalFolder;
     use crate::sink::SinkError;
     use crate::tracks::Participant;
 
@@ -444,6 +528,13 @@ mod tests {
         start_failure: Option<(CaptureError, usize)>,
         attempts: Arc<AtomicUsize>,
         refreshes: Arc<AtomicUsize>,
+        overrun: Overrun,
+    }
+
+    #[derive(Clone, Copy)]
+    enum Overrun {
+        None,
+        OneBlock,
     }
 
     impl FakeCapture {
@@ -457,6 +548,7 @@ mod tests {
                 start_failure: None,
                 attempts: Arc::new(AtomicUsize::new(0)),
                 refreshes: Arc::new(AtomicUsize::new(0)),
+                overrun: Overrun::None,
             }
         }
 
@@ -499,7 +591,20 @@ mod tests {
     }
 
     impl Capture for FakeCapture {
-        fn start(&mut self, _devices: &Devices, _producer: Producer) -> Result<(), CaptureError> {
+        fn start(&mut self, _devices: &Devices, producer: Producer) -> Result<(), CaptureError> {
+            match self.overrun {
+                Overrun::None => {}
+                Overrun::OneBlock => {
+                    let samples = vec![0.0; DEFAULT_FRAMES_PER_BLOCK + 1];
+                    producer.push(BlockRef {
+                        microphone: &[],
+                        system: &samples,
+                        frames: samples.len(),
+                        host_time: 0,
+                        generation: 1,
+                    });
+                }
+            }
             self.starts.fetch_add(1, Ordering::Relaxed);
             self.rebuilds = Rebuilds::default();
             let Some(failure) = owed(&mut self.start_failure) else {
@@ -556,12 +661,26 @@ mod tests {
     }
 
     impl Sink for FakeSink {
-        fn accept(&self, recording: Recording) -> Result<(), SinkError> {
+        fn accept(&self, recording: Recording, _lease: Lease) -> Result<(), SinkError> {
             let Self(accepted) = self;
             accepted
                 .lock()
                 .expect("the accepted recordings")
                 .push(recording);
+            Ok(())
+        }
+    }
+
+    struct BlockedSink {
+        entered: mpsc::Sender<()>,
+        gate: mpsc::Receiver<()>,
+    }
+
+    impl Sink for BlockedSink {
+        fn accept(&self, _recording: Recording, _lease: Lease) -> Result<(), SinkError> {
+            let Self { entered, gate } = self;
+            let _ = entered.send(());
+            let _ = gate.recv();
             Ok(())
         }
     }
@@ -580,6 +699,188 @@ mod tests {
         fn finish(&self) -> Vec<Participant> {
             self.participants.clone()
         }
+    }
+
+    #[derive(Default)]
+    struct FakeTranscripts {
+        begun: Vec<(PathBuf, String)>,
+        taps: Vec<Tap>,
+    }
+
+    impl Transcripts for FakeTranscripts {
+        fn begin(&mut self, partial: &Path, started_at: &str) -> Option<Tee> {
+            let (tee, tap) = tee(TEE_SLOTS);
+            self.begun
+                .push((partial.to_path_buf(), started_at.to_owned()));
+            self.taps.push(tap);
+            Some(tee)
+        }
+    }
+
+    struct HeldTranscripts {
+        gate: Option<mpsc::Receiver<()>>,
+        ended: mpsc::Sender<()>,
+    }
+
+    impl Transcripts for HeldTranscripts {
+        fn begin(&mut self, _partial: &Path, _started_at: &str) -> Option<Tee> {
+            let (tee, tap) = tee(TEE_SLOTS);
+            let gate = self.gate.take()?;
+            let ended = self.ended.clone();
+            thread::spawn(move || {
+                let _ = gate.recv_timeout(Duration::from_secs(20));
+                while !is_end(tap.take(Duration::from_secs(1))) {}
+                let _ = ended.send(());
+            });
+            Some(tee)
+        }
+    }
+
+    fn is_end(taken: Taken) -> bool {
+        match taken {
+            Taken::Ended(_) => true,
+            Taken::Block(_) | Taken::Idle => false,
+        }
+    }
+
+    #[test]
+    fn a_session_begins_one_transcript_and_hands_its_tee_to_the_writer() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::new(None);
+        let sink = FakeSink::default();
+        let mut transcripts = FakeTranscripts::default();
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the take");
+        drop(events);
+
+        run(
+            settings(dir.path(), Duration::from_millis(10)),
+            devices("BuiltInMicrophoneDevice"),
+            &mut capture,
+            &sink,
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut transcripts,
+            },
+            incoming,
+            &shutdown,
+        );
+
+        let accepted = sink.accepted();
+        assert_eq!(accepted.len(), 1);
+        let FakeTranscripts { begun, taps } = transcripts;
+        assert_eq!(
+            begun,
+            vec![(
+                accepted[0].partial.clone(),
+                accepted[0]
+                    .started_at
+                    .to_rfc3339_opts(SecondsFormat::Secs, false)
+            )]
+        );
+        assert_eq!(
+            taps[0].take(Duration::ZERO),
+            Taken::Ended(Some(Ending::Whole { position: 0 })),
+            "the writer closed the tee it was handed"
+        );
+    }
+
+    #[test]
+    fn a_capture_that_does_not_start_begins_no_transcript() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::failing_to_start(CaptureError::NoOutputDevice);
+        let sink = FakeSink::default();
+        let mut transcripts = FakeTranscripts::default();
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the take");
+        drop(events);
+
+        run(
+            settings(dir.path(), Duration::from_millis(10)),
+            devices("BuiltInMicrophoneDevice"),
+            &mut capture,
+            &sink,
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut transcripts,
+            },
+            incoming,
+            &shutdown,
+        );
+
+        assert_eq!(capture.starts.load(Ordering::Relaxed), 1);
+        assert!(transcripts.begun.is_empty());
+    }
+
+    #[test]
+    fn a_transcript_still_held_open_does_not_keep_the_next_session_from_starting() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::new(None);
+        let starts = capture.starts();
+        let sink = FakeSink::default();
+        let (release, gate) = mpsc::channel();
+        let (ended, endings) = mpsc::channel();
+        let mut transcripts = HeldTranscripts {
+            gate: Some(gate),
+            ended,
+        };
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the first take");
+        events
+            .send(ActivityEvent::InputReleased(process(InputState::Idle)))
+            .expect("send the release");
+
+        let (first_ended, started, held) = thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    settings(dir.path(), Duration::from_millis(10)),
+                    devices("BuiltInMicrophoneDevice"),
+                    &mut capture,
+                    &sink,
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut transcripts,
+                    },
+                    incoming,
+                    &shutdown,
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while sink.accepted().is_empty() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            let first_ended = !sink.accepted().is_empty();
+            events
+                .send(ActivityEvent::InputTaken(process(InputState::Running)))
+                .expect("send the second take");
+            while starts.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let started = starts.load(Ordering::Relaxed);
+            let held = endings.try_recv();
+            shutdown.request();
+            drop(events);
+            (first_ended, started, held)
+        });
+        drop(release);
+
+        assert!(first_ended, "the first session ended");
+        assert_eq!(started, 2);
+        assert_eq!(held, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(endings.recv_timeout(Duration::from_secs(5)), Ok(()));
     }
 
     struct FakeActivity {
@@ -647,6 +948,7 @@ mod tests {
             sample_rate: 24_000,
             bit_rate: 96_000,
             grace,
+            completion_hook: CompletionHook::Absent,
         }
     }
 
@@ -726,7 +1028,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &tracks,
+                    Alongside {
+                        tracks: &tracks,
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -754,8 +1059,12 @@ mod tests {
             failed_device_changes,
             verdict,
             written,
+            dropped_blocks,
+            origin,
             participants,
         } = &accepted[0];
+        assert_eq!(*origin, Origin::Session);
+        assert_eq!(*dropped_blocks, 0);
         assert!(
             partial.starts_with(dir.path()),
             "{} is written where it will live",
@@ -810,6 +1119,52 @@ mod tests {
     }
 
     #[test]
+    fn the_blocks_the_ring_dropped_reach_the_recording() {
+        let dir = TempDir::new();
+        let source = FakeActivity {
+            processes: vec![vec![process(InputState::Running)]],
+            devices: vec![devices("BuiltInMicrophoneDevice")],
+            snapshots: AtomicUsize::new(0),
+            samples: AtomicUsize::new(0),
+        };
+        let mut capture = FakeCapture::new(None);
+        capture.overrun = Overrun::OneBlock;
+        let sink = FakeSink::default();
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+        let (stop, stopped) = mpsc::channel();
+
+        thread::scope(|scope| {
+            scope.spawn(|| poll(&source, Duration::from_millis(5), stopped, events));
+            scope.spawn(|| {
+                run(
+                    settings(dir.path(), Duration::from_secs(3600)),
+                    devices("BuiltInMicrophoneDevice"),
+                    &mut capture,
+                    &sink,
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
+                    incoming,
+                    &shutdown,
+                );
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !recording_in_progress(&dir.path()) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            shutdown.request();
+            stop.send(()).expect("stop the poller");
+        });
+
+        let accepted = sink.accepted();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].dropped_blocks, 1);
+    }
+
+    #[test]
     fn a_shutdown_closes_the_recording_in_progress_through_the_session_end_path() {
         let dir = TempDir::new();
         let source = FakeActivity {
@@ -832,7 +1187,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &FakeTracks::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -877,7 +1235,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &FakeTracks::default(),
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut FakeTranscripts::default(),
+            },
             incoming,
             &shutdown,
         );
@@ -910,7 +1271,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &FakeTracks::default(),
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut FakeTranscripts::default(),
+            },
             incoming,
             &shutdown,
         );
@@ -944,21 +1308,84 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &FakeTracks::default(),
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut FakeTranscripts::default(),
+            },
             incoming,
             &shutdown,
         );
 
         assert_eq!(capture.starts.load(Ordering::Relaxed), 1);
         assert_eq!(sink.accepted().len(), 0, "nothing was recorded");
-        assert!(
-            !recording_in_progress(&dir.path()),
-            "a capture that never started leaves no file behind"
+        assert_eq!(
+            fs::read_dir(dir.path())
+                .expect("the output directory")
+                .count(),
+            0,
+            "a capture that never started leaves neither the audio nor its start record"
         );
         assert_eq!(
             capture.refreshes.load(Ordering::Relaxed),
             0,
             "with no session open there is no delivered rate to ask about"
+        );
+    }
+
+    #[test]
+    fn a_session_holds_its_start_record_until_the_sink_has_completed_it() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::new(None);
+        let starts = capture.starts();
+        let sink = LocalFolder::new(None);
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+        let mut settings = settings(dir.path(), Duration::from_millis(10));
+        settings.completion_hook = CompletionHook::Configured;
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the take");
+
+        let (held, described) = thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    settings,
+                    devices("BuiltInMicrophoneDevice"),
+                    &mut capture,
+                    &sink,
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
+                    incoming,
+                    &shutdown,
+                );
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while starts.load(Ordering::Relaxed) < 1 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let mut held = None;
+            let mut described = None;
+            for entry in fs::read_dir(dir.path()).expect("the output directory") {
+                let path = entry.expect("an entry").path();
+                if path.to_string_lossy().ends_with(".json.partial") {
+                    let record = fs::File::open(&path).expect("the start record");
+                    held = Some(macos::try_lock(&record));
+                    described = Some(fs::read(&path).expect("the described session"));
+                }
+            }
+            drop(events);
+            (held, described)
+        });
+
+        assert_eq!(held, Some(Lock::HeldByAnother));
+        let described = described.expect("a start record");
+        let record: StartRecord = serde_json::from_slice(&described).expect("a start record");
+        assert_eq!(record.hook, CompletionHook::Configured);
+        assert!(
+            !recording_in_progress(&dir.path()),
+            "completing the session removes its start record"
         );
     }
 
@@ -982,7 +1409,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &FakeTracks::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1035,7 +1465,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &FakeTracks::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1058,6 +1491,63 @@ mod tests {
         assert_eq!(accepted.len(), 1);
         assert_eq!(accepted[0].device_changes, 1);
         assert_eq!(accepted[0].failed_device_changes, 1);
+    }
+
+    #[test]
+    fn a_blocked_finalization_does_not_keep_the_next_session_from_starting() {
+        let dir = TempDir::new();
+        let mut capture = FakeCapture::new(None);
+        let starts = capture.starts();
+        let (entered, entries) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let sink = Deferred::spawn(BlockedSink { entered, gate });
+        let shutdown = Shutdown::new();
+        let (events, incoming) = mpsc::channel();
+
+        events
+            .send(ActivityEvent::InputTaken(process(InputState::Running)))
+            .expect("send the first take");
+        events
+            .send(ActivityEvent::InputReleased(process(InputState::Idle)))
+            .expect("send the release");
+
+        let (first_ended, started) = thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    settings(dir.path(), Duration::from_millis(10)),
+                    devices("BuiltInMicrophoneDevice"),
+                    &mut capture,
+                    &sink,
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
+                    incoming,
+                    &shutdown,
+                );
+            });
+
+            let first_ended = entries.recv_timeout(Duration::from_secs(5)).is_ok();
+            events
+                .send(ActivityEvent::InputTaken(process(InputState::Running)))
+                .expect("send the second take");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while starts.load(Ordering::Relaxed) < 2 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            let started = starts.load(Ordering::Relaxed);
+            drop(release);
+            shutdown.request();
+            drop(events);
+            (first_ended, started)
+        });
+        sink.join();
+
+        assert!(first_ended, "the first session reached the inner sink");
+        assert_eq!(
+            started, 2,
+            "the second session starts while the first is still being finalized"
+        );
     }
 
     #[test]
@@ -1084,7 +1574,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &FakeTracks::default(),
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut FakeTranscripts::default(),
+            },
             incoming,
             &shutdown,
         );
@@ -1117,7 +1610,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &FakeTracks::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1163,7 +1659,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &FakeTracks::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );

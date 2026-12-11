@@ -30,6 +30,8 @@ jobs:
       - uses: jdx/mise-action@v4
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/Library/Caches/ort.pyke.io
 
       # fmt --check, clippy -D warnings and the test suite, the same gate that
       # guards every task locally.

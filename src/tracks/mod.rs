@@ -435,7 +435,7 @@ impl Lane {
         }
 
         let written = dir.join(format!("{stem}.{AUDIO_EXTENSION}"));
-        let m4a = remux::destination_for(&written);
+        let m4a = written.with_extension(remux::M4A_EXTENSION);
         let kept = match claim(&m4a).map_err(|failure| failure.to_string()) {
             Ok(()) => match remux::to_m4a(&written, &m4a) {
                 Ok(remux::Remuxed {

@@ -13,7 +13,8 @@ use crate::activity::Devices;
 const MAX_FORMATS: usize = 8;
 
 pub use ring::{
-    Block, BlockRef, Consumer, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Drained, Producer, ring,
+    Block, BlockRef, Consumer, DEFAULT_FRAMES_PER_BLOCK, DEFAULT_SLOTS, Drained, Flow, Producer,
+    ring,
 };
 pub use silence::{SILENCE_WINDOW, Silence, Verdict, settled};
 pub use tap::Tap;

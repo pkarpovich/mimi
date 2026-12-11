@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::thread::{self, JoinHandle};
@@ -14,10 +14,9 @@ use thiserror::Error;
 use tracing::{error, info, warn};
 
 use crate::macos;
-use crate::remux::M4A_EXTENSION;
 use crate::session::Shutdown;
 use crate::sink::{
-    AUDIO_EXTENSION, OnComplete, RECORDINGS_DIR_MODE, SIDECAR_EXTENSION, write_private,
+    OnComplete, RECORDINGS_DIR_MODE, SIDECAR_EXTENSION, beside, regular_file, write_private,
 };
 
 const SHELL: &str = "/bin/sh";
@@ -90,17 +89,18 @@ impl Runner for ShellRunner {
         } = self;
         let Job { sidecar, recording } = job;
 
-        let child = Command::new(SHELL)
-            .arg("-c")
-            .arg(command)
-            .current_dir(cwd)
-            .env("MIMI_RECORDING", recording)
-            .env("MIMI_SIDECAR", sidecar)
-            .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .process_group(0)
-            .spawn();
+        let child = speech_host::spawn_alone(
+            Command::new(SHELL)
+                .arg("-c")
+                .arg(command)
+                .current_dir(cwd)
+                .env("MIMI_RECORDING", recording)
+                .env("MIMI_SIDECAR", sidecar)
+                .stdin(Stdio::null())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .process_group(0),
+        );
         let mut child = match child {
             Ok(child) => child,
             Err(source) => return Outcome::Failed(Failure::NotStarted(source)),
@@ -301,8 +301,16 @@ pub fn job_for(sidecar: &Path) -> Option<Job> {
         );
         return None;
     };
-    let found = match fs::symlink_metadata(&recording) {
-        Ok(found) => found,
+    match regular_file(&recording) {
+        Ok(true) => {}
+        Ok(false) => {
+            warn!(
+                "{} is pending but {} is not a recording mimi wrote",
+                sidecar.display(),
+                recording.display()
+            );
+            return None;
+        }
         Err(source) => {
             warn!(
                 "{} is pending but {} could not be looked at: {source}",
@@ -311,42 +319,11 @@ pub fn job_for(sidecar: &Path) -> Option<Job> {
             );
             return None;
         }
-    };
-    if !found.is_file() {
-        warn!(
-            "{} is pending but {} is not a recording mimi wrote",
-            sidecar.display(),
-            recording.display()
-        );
-        return None;
     }
     Some(Job {
         sidecar: sidecar.to_path_buf(),
         recording,
     })
-}
-
-fn beside(sidecar: &Path, file: &str) -> Option<PathBuf> {
-    let mut components = Path::new(file).components();
-    let (Some(Component::Normal(name)), None) = (components.next(), components.next()) else {
-        return None;
-    };
-    let named = Path::new(name);
-    if named.file_stem() != sidecar.file_stem() {
-        return None;
-    }
-    let extension = named.extension()?;
-    let mut audio = false;
-    for candidate in [M4A_EXTENSION, AUDIO_EXTENSION] {
-        if extension == candidate {
-            audio = true;
-            break;
-        }
-    }
-    if !audio {
-        return None;
-    }
-    Some(sidecar.with_file_name(name))
 }
 
 /// scan is every delivery the recordings in `dir` still owe the hook, oldest recording first.
@@ -711,7 +688,7 @@ mod tests {
     use super::*;
     use crate::activity::BundleId;
     use crate::capture::Verdict;
-    use crate::sink::{LocalFolder, Recording, Sink, file_stem};
+    use crate::sink::{Lease, LocalFolder, Origin, Recording, Sink, file_stem};
     use crate::tracks::Participant;
     use crate::writer::Written;
 
@@ -1380,27 +1357,30 @@ mod tests {
         fs::write(&partial, b"adts").expect("write the partial file");
 
         let (sender, sidecars) = mpsc::channel();
+        let recording = Recording {
+            partial,
+            started_at: delivered_at(),
+            ended_at: delivered_at() + chrono::Duration::seconds(1830),
+            bundle_id: BundleId::new("company.thebrowser.browser.helper"),
+            label: "thebrowser".to_owned(),
+            sample_rate: 24_000,
+            channels: 2,
+            device_changes: 1,
+            failed_device_changes: 0,
+            verdict: Verdict::AudioPresent,
+            written: Written::Whole,
+            dropped_blocks: 0,
+            origin: Origin::Session,
+            participants: vec![Participant {
+                track: "101334367".to_owned(),
+                name: Some("Ann".to_owned()),
+                file: "101334367.m4a".to_owned(),
+                offset_ms: 18_800,
+                seconds: 473.7,
+            }],
+        };
         LocalFolder::new(Some(sender))
-            .accept(Recording {
-                partial,
-                started_at: delivered_at(),
-                ended_at: delivered_at() + chrono::Duration::seconds(1830),
-                bundle_id: BundleId::new("company.thebrowser.browser.helper"),
-                label: "thebrowser".to_owned(),
-                sample_rate: 24_000,
-                channels: 2,
-                device_changes: 1,
-                failed_device_changes: 0,
-                verdict: Verdict::AudioPresent,
-                written: Written::Whole,
-                participants: vec![Participant {
-                    track: "101334367".to_owned(),
-                    name: Some("Ann".to_owned()),
-                    file: "101334367.m4a".to_owned(),
-                    offset_ms: 18_800,
-                    seconds: 473.7,
-                }],
-            })
+            .accept(recording, Lease::Absent)
             .expect("accept the recording");
 
         let sidecar = sidecars
@@ -1552,6 +1532,7 @@ mod tests {
     struct FakeClock {
         base: Instant,
         offset: Arc<Mutex<Duration>>,
+        reads: Arc<AtomicU32>,
     }
 
     impl FakeClock {
@@ -1559,16 +1540,35 @@ mod tests {
             Self {
                 base: Instant::now(),
                 offset: Arc::new(Mutex::new(Duration::ZERO)),
+                reads: Arc::new(AtomicU32::new(0)),
             }
         }
 
         fn now(&self) -> Instant {
-            let Self { base, offset } = self;
+            let Self {
+                base,
+                offset,
+                reads,
+            } = self;
+            reads.fetch_add(1, Ordering::SeqCst);
             *base + *offset.lock().expect("the fake clock")
         }
 
+        fn reads(&self) -> u32 {
+            let Self {
+                base: _,
+                offset: _,
+                reads,
+            } = self;
+            reads.load(Ordering::SeqCst)
+        }
+
         fn advance(&self, by: Duration) {
-            let Self { base: _, offset } = self;
+            let Self {
+                base: _,
+                offset,
+                reads: _,
+            } = self;
             let mut offset = offset.lock().expect("the fake clock");
             *offset += by;
         }
@@ -1890,12 +1890,19 @@ mod tests {
         });
         assert!(!delivered(&sidecar));
 
+        // The retry is dated by a clock read that follows the run: after two more reads that one
+        // is over, and a single advance is enough.
+        let seen = clock.reads();
+        eventually("the hook thread stopped reading the clock", || {
+            clock.reads() >= seen + 2
+        });
         clock.advance(RETRY_BASE);
         eventually("a delivery mimi could not record was dropped", || {
             ran.ran().len() == 2
         });
         raised.request();
         thread.join().expect("the hook thread");
+        assert_eq!(ran.ran().len(), 2);
         assert!(
             !delivered(&sidecar),
             "a delivery mimi could not record must not look delivered"

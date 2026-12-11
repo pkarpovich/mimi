@@ -19,11 +19,12 @@ use objc2_core_audio_types::{
     kAudioFormatLinearPCM, kAudioFormatMPEG4AAC,
 };
 use objc2_core_foundation::CFURL;
+use speech_host::{Block as SpeechBlock, Ending, Offer, Tee, rate_of};
 use thiserror::Error;
 use tracing::warn;
 
 use crate::capture::{
-    Block, Consumer, Drained, Formats, SILENCE_WINDOW, Silence, Verdict, settled,
+    Block, Consumer, Drained, Flow, Formats, SILENCE_WINDOW, Silence, Verdict, settled,
 };
 
 /// CHANNELS is how many channels a recording carries: the microphone left, everyone else right.
@@ -54,11 +55,12 @@ pub enum WriterError {
 }
 
 /// WriterSettings is the file a session writes and the encoder it is written through.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct WriterSettings {
     pub path: PathBuf,
     pub sample_rate: u32,
     pub bit_rate: u32,
+    pub tee: Option<Tee>,
 }
 
 /// Errors is the slot a writer-thread failure lands in, read once the thread has joined.
@@ -97,17 +99,19 @@ pub enum Written {
     Failed,
 }
 
-/// Finished is what the writer thread leaves behind: the failure it hit and its silence verdict.
+/// Finished is what the writer thread leaves behind: its failure, silence verdict and losses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finished {
     pub error: Option<WriterError>,
     pub verdict: Verdict,
+    pub flow: Flow,
+    pub dropped_frames: u64,
 }
 
 /// Writer is the run loop's handle on the thread that owns the open file.
 pub struct Writer {
     stop: Sender<()>,
-    thread: JoinHandle<Verdict>,
+    thread: JoinHandle<(Verdict, Flow, u64)>,
     errors: Errors,
 }
 
@@ -120,16 +124,18 @@ impl Writer {
             errors,
         } = self;
         drop(stop);
-        let verdict = match thread.join() {
-            Ok(verdict) => verdict,
+        let (verdict, flow, dropped_frames) = match thread.join() {
+            Ok(stopped) => stopped,
             Err(_) => {
                 errors.set(WriterError::Panicked);
-                Verdict::Undecided
+                (Verdict::Undecided, Flow::default(), 0)
             }
         };
         Finished {
             error: errors.take(),
             verdict,
+            flow,
+            dropped_frames,
         }
     }
 }
@@ -159,24 +165,27 @@ fn run(
     formats: Formats,
     errors: Errors,
     stopping: Receiver<()>,
-) -> Verdict {
+) -> (Verdict, Flow, u64) {
     let WriterSettings {
         path,
         sample_rate,
         bit_rate,
+        tee,
     } = settings;
+    let mut speech = Speech::new(tee);
     let file = match AacFile::create(&path, sample_rate, CHANNELS, bit_rate) {
         Ok(file) => file,
         Err(error) => {
             errors.set(error);
-            return Verdict::Undecided;
+            speech.close(Written::Failed);
+            return (Verdict::Undecided, consumer.flow(), 0);
         }
     };
 
     let mut silence = Silence::new(SILENCE_WINDOW);
     let mut session = Verdict::Undecided;
     let mut encoding = Encoding::new(consumer.frames_per_block());
-    loop {
+    let (verdict, mut carried) = 'recording: loop {
         let stop = match stopping.try_recv() {
             Ok(()) => Stopping::Yes,
             Err(TryRecvError::Disconnected) => Stopping::Yes,
@@ -195,18 +204,89 @@ fn run(
                 &mut encoding,
                 &mut silence,
                 &mut session,
+                &mut speech,
             );
             let Err(error) = written else {
                 continue;
             };
             errors.set(error);
-            return settled(session, silence.verdict());
+            break 'recording (settled(session, silence.verdict()), Written::Failed);
         }
 
         match stop {
-            Stopping::Yes => return settled(session, silence.verdict()),
+            Stopping::Yes => break (settled(session, silence.verdict()), Written::Whole),
             Stopping::No => thread::sleep(DRAIN_INTERVAL),
         }
+    };
+    if let Err(error) = file.close() {
+        errors.set(error);
+        carried = Written::Failed;
+    }
+    let dropped_frames = speech.close(carried);
+    (verdict, consumer.flow(), dropped_frames)
+}
+
+struct Speech {
+    tee: Option<Tee>,
+    position: u64,
+    dropped: u64,
+}
+
+impl Speech {
+    fn new(tee: Option<Tee>) -> Self {
+        Self {
+            tee,
+            position: 0,
+            dropped: 0,
+        }
+    }
+
+    fn offer(&mut self, samples: &[f32], frames: usize, hz: f64) {
+        if frames == 0 {
+            return;
+        }
+        let position = self.position;
+        self.position = position.saturating_add(frames as u64);
+        let Some(tee) = self.tee.take() else {
+            return;
+        };
+        let Some(rate) = rate_of(hz) else {
+            warn!("speech cannot carry audio at {hz} Hz");
+            tee.close(Ending::Unsupported);
+            return;
+        };
+        let frames = u32::try_from(frames).expect("a block the file took fits the wire");
+        let offered = tee.offer(SpeechBlock {
+            rate,
+            position,
+            frames,
+            samples: samples.to_vec(),
+        });
+        match offered {
+            Offer::Queued => {}
+            Offer::Dropped {
+                position: _,
+                frames,
+            } => self.dropped = self.dropped.saturating_add(frames.into()),
+            Offer::Gone => return,
+        }
+        self.tee = Some(tee);
+    }
+
+    fn close(self, written: Written) -> u64 {
+        let Self {
+            tee,
+            position,
+            dropped,
+        } = self;
+        let Some(tee) = tee else {
+            return dropped;
+        };
+        tee.close(match written {
+            Written::Whole => Ending::Whole { position },
+            Written::Failed => Ending::Failed { position },
+        });
+        dropped
     }
 }
 
@@ -238,6 +318,7 @@ fn write_block(
     encoding: &mut Encoding,
     silence: &mut Silence,
     session: &mut Verdict,
+    speech: &mut Speech,
 ) -> Result<(), WriterError> {
     let Block {
         microphone,
@@ -276,7 +357,9 @@ fn write_block(
         }
     };
     silence.feed(samples, block_duration(frames, rate));
-    file.write(samples, frames)
+    file.write(samples, frames)?;
+    speech.offer(samples, frames, rate);
+    Ok(())
 }
 
 fn block_duration(frames: usize, sample_rate: f64) -> Duration {
@@ -498,6 +581,15 @@ impl AacFile {
         })
     }
 
+    fn close(self) -> Result<(), WriterError> {
+        let file = ManuallyDrop::new(self);
+        let status = unsafe { ExtAudioFileDispose(file.file) };
+        if status != 0 {
+            return Err(WriterError::Close(status));
+        }
+        Ok(())
+    }
+
     fn set_client_format(&self, sample_rate: f64) -> Result<(), WriterError> {
         let mut format = client_stream_format(sample_rate, self.channels);
         let status = unsafe {
@@ -579,15 +671,6 @@ impl AacFile {
         }
         Ok(())
     }
-
-    fn close(self) -> Result<(), WriterError> {
-        let file = ManuallyDrop::new(self);
-        let status = unsafe { ExtAudioFileDispose(file.file) };
-        if status != 0 {
-            return Err(WriterError::Close(status));
-        }
-        Ok(())
-    }
 }
 
 impl Drop for AacFile {
@@ -630,8 +713,11 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    use speech_host::{TEE_SLOTS, Taken, Tap, tee};
+
     use super::*;
     use crate::capture::{BlockRef, ring};
+    use crate::macos::audiofile::{File, Kind};
 
     static NEXT_FILE: AtomicU32 = AtomicU32::new(0);
 
@@ -835,9 +921,7 @@ mod tests {
         assert_eq!(resampled(&[vec![0.5, 0.5]], 24_000.0, 0.0), nothing);
     }
 
-    #[test]
-    fn a_clean_run_leaves_the_error_slot_empty_and_the_file_written() {
-        let file = TempFile::new();
+    fn assert_a_clean_run(file: &TempFile, tee: Option<Tee>) {
         let formats = Formats::new();
         formats.publish(1, 48_000.0);
 
@@ -859,12 +943,27 @@ mod tests {
                 path: file.path().to_path_buf(),
                 sample_rate: 24_000,
                 bit_rate: 96_000,
+                tee,
             },
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow,
+            dropped_frames: _,
+        } = writer.finish();
         assert_eq!(error, None);
+        assert_eq!(
+            flow,
+            Flow {
+                blocks: 8,
+                dropped: 0,
+                high_water: 8,
+                largest_block: 2048,
+            }
+        );
         assert_eq!(
             verdict,
             Verdict::AudioPresent,
@@ -876,6 +975,240 @@ mod tests {
             written.len() > 0,
             "a clean run must leave encoded audio behind"
         );
+    }
+
+    #[test]
+    fn a_clean_run_leaves_the_error_slot_empty_and_the_file_written() {
+        assert_a_clean_run(&TempFile::new(), None);
+    }
+
+    fn taken(tap: &Tap) -> (Vec<SpeechBlock>, Option<Ending>) {
+        let mut blocks = Vec::new();
+        loop {
+            match tap.take(DRAIN_INTERVAL) {
+                Taken::Block(block) => blocks.push(block),
+                Taken::Idle => {}
+                Taken::Ended(ending) => return (blocks, ending),
+            }
+        }
+    }
+
+    #[test]
+    fn a_clean_run_is_the_same_with_a_tee_that_is_read_and_one_nobody_reads() {
+        let (read, tap) = tee(TEE_SLOTS);
+        let reader = thread::spawn(move || taken(&tap));
+        assert_a_clean_run(&TempFile::new(), Some(read));
+        let (blocks, ending) = reader.join().expect("the reader of the tee");
+        assert_eq!(blocks.len(), 8);
+        assert_eq!(ending, Some(Ending::Whole { position: 8 * 2048 }));
+
+        let (unread, _tap) = tee(1);
+        assert_a_clean_run(&TempFile::new(), Some(unread));
+    }
+
+    #[test]
+    fn the_tee_carries_what_the_file_was_given_at_contiguous_positions() {
+        let file = TempFile::new();
+        let formats = Formats::new();
+        formats.publish(1, 24_000.0);
+        formats.publish(2, 48_000.0);
+
+        let (producer, consumer) = ring(16, 2048);
+        let microphone = vec![0.25; 2048];
+        let system = vec![-0.25; 2048];
+        for (host_time, generation) in [1, 1, 2, 2].into_iter().enumerate() {
+            producer.push(BlockRef {
+                microphone: &microphone,
+                system: &system,
+                frames: 2048,
+                host_time: host_time as u64,
+                generation,
+            });
+        }
+
+        let (writing, tap) = tee(TEE_SLOTS);
+        let writer = spawn(
+            WriterSettings {
+                path: file.path().to_path_buf(),
+                sample_rate: 24_000,
+                bit_rate: 96_000,
+                tee: Some(writing),
+            },
+            consumer,
+            formats,
+        );
+        let Finished {
+            error,
+            verdict: _,
+            flow: _,
+            dropped_frames,
+        } = writer.finish();
+        assert_eq!(error, None);
+        assert_eq!(dropped_frames, 0);
+
+        let stereo = folded(&microphone, &system, 2048);
+        let halved = resampled(&[stereo.clone(), stereo.clone()], 48_000.0, 24_000.0);
+        let rate = rate_of(24_000.0).expect("a rate of the wire");
+        let mut expected = Vec::new();
+        let mut position = 0;
+        for samples in [&stereo, &stereo, &halved[0], &halved[1]] {
+            let frames = u32::try_from(samples.len() / 2).expect("a short block");
+            expected.push(SpeechBlock {
+                rate,
+                position,
+                frames,
+                samples: samples.clone(),
+            });
+            position += u64::from(frames);
+        }
+        assert_eq!(position, 6144);
+
+        let (blocks, ending) = taken(&tap);
+        assert_eq!(blocks, expected);
+        assert_eq!(ending, Some(Ending::Whole { position }));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_created_closes_the_tee_as_failed_at_the_start() {
+        let file = TempFile::new();
+        let (writing, tap) = tee(1);
+        let (_producer, consumer) = ring(16, 2048);
+        let writer = spawn(
+            WriterSettings {
+                path: file.path().join("no-such-directory.aac"),
+                sample_rate: 24_000,
+                bit_rate: 96_000,
+                tee: Some(writing),
+            },
+            consumer,
+            Formats::new(),
+        );
+        let Finished {
+            error,
+            verdict: _,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
+        assert!(error.is_some());
+        assert_eq!(
+            taken(&tap),
+            (Vec::new(), Some(Ending::Failed { position: 0 }))
+        );
+    }
+
+    #[test]
+    fn a_write_that_fails_closes_the_tee_as_failed() {
+        let file = TempFile::new();
+        let formats = Formats::new();
+        formats.publish(1, -1.0);
+        let (producer, consumer) = ring(16, 2048);
+        let samples = vec![0.25; 2048];
+        producer.push(BlockRef {
+            microphone: &samples,
+            system: &samples,
+            frames: 2048,
+            host_time: 0,
+            generation: 1,
+        });
+        let (writing, tap) = tee(1);
+        let writer = spawn(
+            WriterSettings {
+                path: file.path().to_path_buf(),
+                sample_rate: 24_000,
+                bit_rate: 96_000,
+                tee: Some(writing),
+            },
+            consumer,
+            formats,
+        );
+        let Finished {
+            error,
+            verdict: _,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
+        assert!(error.is_some());
+        assert_eq!(
+            taken(&tap),
+            (Vec::new(), Some(Ending::Failed { position: 0 }))
+        );
+    }
+
+    fn packets_of_a_run(tee: Option<Tee>) -> (u64, u64) {
+        let file = TempFile::new();
+        let formats = Formats::new();
+        formats.publish(1, 48_000.0);
+        let (producer, consumer) = ring(16, 2048);
+        let samples = vec![0.25; 2048];
+        for round in 0..8 {
+            producer.push(BlockRef {
+                microphone: &samples,
+                system: &samples,
+                frames: 2048,
+                host_time: round,
+                generation: 1,
+            });
+        }
+        let writer = spawn(
+            WriterSettings {
+                path: file.path().to_path_buf(),
+                sample_rate: 24_000,
+                bit_rate: 96_000,
+                tee,
+            },
+            consumer,
+            formats,
+        );
+        let Finished {
+            error,
+            verdict: _,
+            flow: _,
+            dropped_frames,
+        } = writer.finish();
+        assert_eq!(error, None);
+        let packets = File::open(file.path(), Kind::Adts)
+            .expect("a readable recording")
+            .packet_count()
+            .expect("a packet count");
+        (packets, dropped_frames)
+    }
+
+    #[test]
+    fn a_full_tee_takes_nothing_from_the_recording() {
+        let (whole, _) = packets_of_a_run(None);
+        let (writing, tap) = tee(2);
+
+        let (packets, dropped_frames) = packets_of_a_run(Some(writing));
+
+        assert_eq!(packets, whole);
+        assert_eq!(dropped_frames, 6 * 2048);
+        let (blocks, ending) = taken(&tap);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(ending, Some(Ending::Whole { position: 8 * 2048 }));
+    }
+
+    #[test]
+    fn a_rate_the_wire_cannot_carry_closes_the_tee_once_as_unsupported() {
+        let (writing, tap) = tee(2);
+        let mut speech = Speech::new(Some(writing));
+
+        speech.offer(&[0.0, 0.0], 1, 44_100.5);
+        speech.offer(&[0.0, 0.0], 1, 48_000.0);
+
+        assert_eq!(speech.close(Written::Whole), 0);
+        assert_eq!(taken(&tap), (Vec::new(), Some(Ending::Unsupported)));
+    }
+
+    #[test]
+    fn a_feed_that_is_gone_is_offered_nothing_more_and_counts_no_loss() {
+        let (writing, tap) = tee(1);
+        drop(tap);
+        let mut speech = Speech::new(Some(writing));
+
+        speech.offer(&[0.0, 0.0], 1, 48_000.0);
+
+        assert!(speech.tee.is_none());
+        assert_eq!(speech.close(Written::Whole), 0);
     }
 
     #[test]
@@ -901,11 +1234,17 @@ mod tests {
                 path: file.path().to_path_buf(),
                 sample_rate: 24_000,
                 bit_rate: 96_000,
+                tee: None,
             },
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
         assert_eq!(error, None);
         assert_eq!(verdict, Verdict::Silent);
     }
@@ -941,11 +1280,17 @@ mod tests {
                 path: file.path().to_path_buf(),
                 sample_rate: 24_000,
                 bit_rate: 96_000,
+                tee: None,
             },
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
         assert_eq!(error, None);
         assert_eq!(
             verdict,
@@ -986,11 +1331,17 @@ mod tests {
                 path: file.path().to_path_buf(),
                 sample_rate: 24_000,
                 bit_rate: 96_000,
+                tee: None,
             },
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
         assert_eq!(error, None);
         assert_eq!(
             verdict,
@@ -1031,11 +1382,17 @@ mod tests {
                 path: file.path().to_path_buf(),
                 sample_rate: 24_000,
                 bit_rate: 96_000,
+                tee: None,
             },
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
         assert_eq!(error, None);
         assert_eq!(
             verdict,
@@ -1078,11 +1435,17 @@ mod tests {
                 path: file.path().to_path_buf(),
                 sample_rate: 24_000,
                 bit_rate: 96_000,
+                tee: None,
             },
             consumer,
             formats,
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
         assert_eq!(
             error, None,
             "a rate change must be resampled, not re-applied to the open file"
@@ -1111,11 +1474,17 @@ mod tests {
                 path: PathBuf::from("/mimi-writer-test-missing-directory/out.aac"),
                 sample_rate: 24_000,
                 bit_rate: 96_000,
+                tee: None,
             },
             consumer,
             Formats::new(),
         );
-        let Finished { error, verdict } = writer.finish();
+        let Finished {
+            error,
+            verdict,
+            flow: _,
+            dropped_frames: _,
+        } = writer.finish();
         assert_eq!(verdict, Verdict::Undecided);
         let error = error.expect("an unwritable path is reported");
         match error {
