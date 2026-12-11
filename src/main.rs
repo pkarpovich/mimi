@@ -196,7 +196,7 @@ fn run() -> ExitCode {
         eprintln!("mimi: {} could not be looked at", program.display());
         return ExitCode::FAILURE;
     };
-    let mut transcripts = speech::beside(live_transcript, &program);
+    let mut transcripts = speech::beside(live_transcript, &program, speech::model_dir(&home));
     let (unwatch, unwatched) = mpsc::channel();
     thread::spawn({
         let shutdown = shutdown.clone();

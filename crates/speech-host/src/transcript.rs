@@ -28,6 +28,8 @@ pub enum Reason {
     RecordingFailed,
     #[serde(rename = "worker not started")]
     WorkerNotStarted,
+    #[serde(rename = "no model")]
+    NoModel,
     #[serde(rename = "worker exited")]
     WorkerExited,
     #[serde(rename = "worker stalled")]
@@ -242,6 +244,16 @@ mod tests {
 
     fn json(line: &TranscriptLine) -> String {
         serde_json::to_string(line).unwrap()
+    }
+
+    #[test]
+    fn a_missing_model_is_spelled_no_model() {
+        let line = TranscriptLine::End(Outcome::Incomplete(Reason::NoModel));
+
+        assert_eq!(
+            json(&line),
+            r#"{"kind":"end","outcome":"incomplete","reason":"no model"}"#
+        );
     }
 
     fn heard(event: Event, hz: u32) -> Option<String> {

@@ -16,6 +16,7 @@ pub const HEADER_LEN: usize = 24;
 pub const HELLO_MAX: u32 = 4096;
 pub const FRAMES_MAX: u32 = 65_536;
 pub const LANES_MAX: u8 = 8;
+pub const EXIT_NO_MODEL: u8 = 5;
 const SAMPLE_LEN: u32 = 4;
 
 /// Lanes is the number of interleaved channels in a pcm payload, from 1 to `LANES_MAX`.

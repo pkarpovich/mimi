@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -8,16 +9,27 @@ use crate::config::LiveTranscript;
 use crate::session::Transcripts;
 
 const WORKER: &str = "mimi-speech";
+const MODEL_RELATIVE_PATH: &str = "Library/Application Support/mimi/models/gigaam-v4";
 
 /// LiveTranscripts gives each session a transcript fed by a speech worker of its own.
 pub struct LiveTranscripts<C> {
     supervisors: Supervisors,
     worker: PathBuf,
+    model: PathBuf,
     clock: C,
 }
 
+/// model_dir is where every build of mimi under `home` looks for the model.
+pub fn model_dir(home: &Path) -> PathBuf {
+    home.join(MODEL_RELATIVE_PATH)
+}
+
 /// beside answers the transcripts `switch` asks for, if the worker is there next to `program`.
-pub fn beside(switch: LiveTranscript, program: &Path) -> Option<LiveTranscripts<fn() -> Instant>> {
+pub fn beside(
+    switch: LiveTranscript,
+    program: &Path,
+    model: PathBuf,
+) -> Option<LiveTranscripts<fn() -> Instant>> {
     match switch {
         LiveTranscript::Off => return None,
         LiveTranscript::On => {}
@@ -33,6 +45,7 @@ pub fn beside(switch: LiveTranscript, program: &Path) -> Option<LiveTranscripts<
     Some(LiveTranscripts {
         supervisors: Supervisors::default(),
         worker,
+        model,
         clock: Instant::now,
     })
 }
@@ -43,9 +56,20 @@ impl<C> LiveTranscripts<C> {
         let Self {
             supervisors,
             worker: _,
+            model: _,
             clock: _,
         } = self;
         supervisors.close(SPEECH_EXIT_DRAIN, SPEECH_EXIT_REAP);
+    }
+}
+
+fn settings(worker: &Path, model: &Path, partial: &Path, started_at: &str) -> Settings {
+    Settings {
+        program: worker.to_path_buf(),
+        arguments: vec![OsString::from("--model"), model.as_os_str().to_owned()],
+        partial: partial.to_path_buf(),
+        started_at: started_at.to_owned(),
+        timeouts: Timeouts::default(),
     }
 }
 
@@ -57,15 +81,10 @@ where
         let Self {
             supervisors,
             worker,
+            model,
             clock,
         } = self;
-        let settings = Settings {
-            program: worker.clone(),
-            arguments: Vec::new(),
-            partial: partial.to_path_buf(),
-            started_at: started_at.to_owned(),
-            timeouts: Timeouts::default(),
-        };
+        let settings = settings(worker, model, partial, started_at);
         supervisors.start(settings, clock.clone())
     }
 }
@@ -73,6 +92,7 @@ where
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
@@ -111,23 +131,80 @@ mod tests {
     }
 
     #[test]
+    fn the_model_is_in_the_application_support_of_the_home() {
+        assert_eq!(
+            model_dir(Path::new("/Users/tester")),
+            Path::new("/Users/tester/Library/Application Support/mimi/models/gigaam-v4")
+        );
+    }
+
+    #[test]
+    fn a_session_gives_the_worker_the_model_directory() {
+        let Settings {
+            program,
+            arguments,
+            partial: _,
+            started_at: _,
+            timeouts: _,
+        } = settings(
+            Path::new("/app/mimi-speech"),
+            Path::new("/models/not there"),
+            Path::new("/out/meeting.aac.partial"),
+            "2026-12-10T14:32:05+01:00",
+        );
+        assert_eq!(program, Path::new("/app/mimi-speech"));
+        assert_eq!(arguments, ["--model", "/models/not there"]);
+    }
+
+    #[test]
+    fn beginning_starts_the_worker_with_the_model_directory() {
+        let dir = TempDir::new();
+        let worker = dir.join(WORKER);
+        fs::write(&worker, "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\n").expect("a worker");
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).expect("an executable");
+        let model = dir.join("model");
+        let mut transcripts = LiveTranscripts {
+            supervisors: Supervisors::default(),
+            worker,
+            model: model.clone(),
+            clock: Instant::now,
+        };
+
+        let tee = transcripts.begin(
+            &dir.join("meeting.aac.partial"),
+            "2026-12-10T14:32:05+01:00",
+        );
+
+        let expected = format!("--model\n{}\n", model.display());
+        let arguments = dir.join("mimi-speech.args");
+        let deadline = Instant::now() + WAIT;
+        while fs::read_to_string(&arguments).ok().as_ref() != Some(&expected) {
+            assert!(Instant::now() < deadline, "the worker got other arguments");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(tee);
+        transcripts.close();
+    }
+
+    #[test]
     fn the_switch_off_builds_nothing_even_with_a_worker_there() {
         let dir = TempDir::new();
         fs::write(dir.join(WORKER), "").expect("a worker");
-        assert!(beside(LiveTranscript::Off, &dir.join("mimi")).is_none());
+        assert!(beside(LiveTranscript::Off, &dir.join("mimi"), dir.join("model")).is_none());
     }
 
     #[test]
     fn the_switch_on_without_a_worker_builds_nothing() {
         let dir = TempDir::new();
-        assert!(beside(LiveTranscript::On, &dir.join("mimi")).is_none());
+        assert!(beside(LiveTranscript::On, &dir.join("mimi"), dir.join("model")).is_none());
     }
 
     #[test]
     fn the_switch_on_uses_the_worker_beside_the_executable() {
         let dir = TempDir::new();
         fs::write(dir.join(WORKER), "").expect("a worker");
-        let transcripts = beside(LiveTranscript::On, &dir.join("mimi")).expect("a worker is there");
+        let transcripts = beside(LiveTranscript::On, &dir.join("mimi"), dir.join("model"))
+            .expect("a worker is there");
         assert_eq!(transcripts.worker, dir.join(WORKER));
     }
 
@@ -149,6 +226,7 @@ mod tests {
         let mut transcripts = LiveTranscripts {
             supervisors: Supervisors::default(),
             worker: PathBuf::from("/usr/bin/true"),
+            model: dir.join("model"),
             clock,
         };
 

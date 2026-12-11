@@ -112,7 +112,7 @@ A stopping daemon completes the sessions that have already ended, and the one in
 | `poll_interval_ms` | integer | `1000` | how often the microphone holders are sampled |
 | `on_complete` | string | unset | a shell command run once for every recording that completes while it is configured; absent means no hook, blank is a startup error |
 | `on_complete_timeout_seconds` | integer | `120` | how long one run of that command may take before its process group is killed |
-| `live_transcript` | boolean | `false` | write `<stem>.live.jsonl` while recording; needs the `mimi-speech` worker beside the executable, which the released app does not carry yet (see Live transcript) |
+| `live_transcript` | boolean | `false` | write `<stem>.live.jsonl` while recording; needs the speech model, which mimi does not download (see Live transcript) |
 
 Print the effective configuration and exit:
 
@@ -151,9 +151,29 @@ Under launchd the environment is minimal - `PATH` is `/usr/bin:/bin:/usr/sbin:/s
 
 ## Live transcript
 
-With `live_transcript = true`, mimi hands a copy of the audio it has just written to a worker process, `mimi-speech`, and writes the phrases that come back to `<stem>.live.jsonl`, a file that grows while the meeting runs.
+With `live_transcript = true`, mimi hands a copy of the audio it has just written to a worker process, `mimi-speech`, and writes the phrases that come back to `<stem>.live.jsonl`, a file that grows while the meeting runs. The worker recognizes speech with the GigaAM-v4 model, run through ONNX Runtime on the CPU. On the synthetic test clip it writes both the Russian and the English speech. Each channel is recognized on its own.
 
-**The worker recognizes nothing yet, and the released app does not carry it.** It is inert: for every second of audio it answers one placeholder phrase per channel, whose text is a count of frames. No speech engine and no model are involved. `Mimi.app` ships without `mimi-speech`, so the switch does something only for a development build, where `cargo build` puts the worker beside `mimi` in `target/` (`cargo run` alone does not promise it). mimi looks for the worker once at startup. With the switch on and no worker there, it logs one warning and records as if the switch were off.
+`Mimi.app` carries the worker. In a development build `cargo build` puts it beside `mimi` in `target/` (`cargo run` alone does not promise it). mimi looks for the worker once at startup. With the switch on and no worker there, it logs one warning and records as if the switch were off.
+
+### The model
+
+The model is not in the app and mimi never downloads it. Without it the recording is made as usual, and the transcript file holds only its `start` line and an `end` line that says `incomplete` with `no model`. Build the model once, from a checkout of this repository.
+
+```sh
+./scripts/speech-model.fish
+```
+
+The script needs `fish`, `uv`, `git`, `say`, `afconvert` and the system voices Milena and Samantha, which speak its test clip. It downloads the GigaAM sources at a pinned commit, the Python packages that export them (PyTorch among them) and the model checkpoint, whose SHA-256 it checks. The result, a little under 1 GB, goes to `~/Library/Application Support/mimi/models/gigaam-v4`. Every build of mimi uses that one place. The script refuses to run when the directory exists, so remove it to build the model again. A model that is installed while the daemon runs is used by the next session.
+
+### What it costs
+
+While a meeting runs, the worker takes about 1.1 GB of memory and under half of one CPU core, at low priority (`nice` 10). Measured on an M1 Max with two channels in real time: 0.42 of a core and a peak footprint of 1.10 GB. The model loads in about 3 s at the start of a session, and the audio of those seconds is not lost.
+
+Words reach the file in pieces. The model takes the audio 640 ms at a time, and the worker holds the last word until it knows the word is over. On the test clip a word was held 0.64 s in the median and 1.28 s at the 95th percentile after the model produced it. This is a measurement, not a limit, and it is not the delay from the microphone to the file, which has not been measured.
+
+The audio never leaves the machine. The model runs locally and the telemetry of ONNX Runtime is turned off. Only the build script uses the network.
+
+### The file
 
 The transcript never costs the recording anything: a worker that crashes, hangs or falls behind costs that meeting's transcript, or a stretch of it, and the audio is written as usual. A dead worker is not restarted within a session.
 
@@ -161,10 +181,11 @@ The file is mode `0600`, one JSON object per line, each line flushed as it is wr
 
 ```json
 {"kind":"start","started_at":"2026-08-30T14:32:05+02:00","lanes":["microphone","system"]}
-{"kind":"ready","engine":"inert","rate":24000}
-{"kind":"phrase","lane":"microphone","id":0,"start_ms":0,"end_ms":1000,"text":"24000 frames"}
-{"kind":"phrase","lane":"system","id":1,"start_ms":0,"end_ms":1000,"text":"24000 frames"}
-{"kind":"gap","start_ms":1000,"end_ms":1500}
+{"kind":"ready","engine":"gigaam-v4","rate":24000}
+{"kind":"phrase","lane":"microphone","id":0,"start_ms":240,"end_ms":560,"text":" Добрый"}
+{"kind":"phrase","lane":"system","id":1,"start_ms":400,"end_ms":720,"text":" Привет,"}
+{"kind":"phrase","lane":"microphone","id":2,"start_ms":720,"end_ms":1320,"text":" день,"}
+{"kind":"gap","start_ms":61000,"end_ms":61480}
 {"kind":"end","outcome":"complete"}
 ```
 
@@ -172,11 +193,13 @@ The file is mode `0600`, one JSON object per line, each line flushed as it is wr
 |---|---|---|
 | `start` | `started_at`, `lanes` | the first line, written when the file is created, before the worker exists; `started_at` is the session's |
 | `ready` | `engine`, `rate` | the worker answered; `rate` is the rate of the audio it is given, which is what capture delivered first and can differ from the file's `sample_rate`; the times agree with the recording either way |
-| `phrase` | `lane`, `id`, `start_ms`, `end_ms`, `text` | words heard on `microphone` (you) or `system` (everyone else); `id` only ever grows |
-| `gap` | `start_ms`, `end_ms` | a stretch of the recording the worker was never given because it fell behind; the audio file holds it, the transcript does not |
+| `phrase` | `lane`, `id`, `start_ms`, `end_ms`, `text` | a piece of the text heard on `microphone` (you) or `system` (everyone else), one word or several; `id` only ever grows |
+| `gap` | `start_ms`, `end_ms` | a stretch of the recording the worker was never given because it fell behind; the audio file holds it, the transcript does not. Audio between two gaps that lasts less than about 330 ms is not transcribed either |
 | `end` | `outcome`, `reason` | the last line: `complete`, or `incomplete` with a reason |
 
-Times are milliseconds from the first frame of the recording.
+Times are milliseconds from the first frame of the recording. A `text` that starts a word starts with a space, and one that continues the word before it does not. Write the texts of one lane one after another, with nothing between them, to get its transcript.
+
+The worker holds up to 10 s of audio that it has not recognized yet. A worker that is slower than the meeting shows it as a transcript that runs that late, and then as `gap` lines.
 
 `complete` means the worker answered for everything it was sent, up to the end of a file that was written and closed without an error, and then exited cleanly. `gap` lines can precede it. Anything else is `incomplete`:
 
@@ -187,6 +210,7 @@ Times are milliseconds from the first frame of the recording.
 | `unsupported rate` | the capture delivered a rate the worker cannot be given: not a whole number, or outside 8000 to 192000 Hz |
 | `recording failed` | the recording itself could not be written or closed |
 | `worker not started` | `mimi-speech` could not be run |
+| `no model` | the model directory is missing or incomplete, or the model does not load; the log of mimi names the cause |
 | `worker exited` | the worker ended, or stopped taking audio, before the transcript was complete |
 | `worker stalled` | one write of audio to the worker did not finish within 10 seconds |
 | `worker broke the protocol` | the worker sent something that does not agree with what it was given, or left too many gaps unanswered |
@@ -218,7 +242,7 @@ The script signs with the hardened runtime, which denies the microphone outright
 
 A release goes one step further: the workflow notarizes the signed bundle with Apple and staples the ticket to it, so Gatekeeper answers `accepted` for the app the cask installs - `spctl --assess --type exec /Applications/Mimi.app` shows `source=Notarized Developer ID`. A bundle from `build-signed.sh` is signed but not notarized, which launchd does not mind (it starts the binary directly) and Finder does (it refuses to open the app). The release fails rather than ships if the verdict is anything else.
 
-For distribution there is `scripts/bundle.sh <binary> <out-dir> [identity]`, which assembles `Mimi.app` around the same binary, gives it the icon and `LSUIElement`, and signs the bundle with the same entitlements. The bundle exists for one reason: TCC identifies a bundle by its identifier at a path that does not move, and a loose binary by its absolute path - which any package manager changes on every version, taking the microphone grant with it. The icon comes from `assets/AppIcon.icns`, which is committed; `scripts/icon.sh` regenerates it from `assets/icon.svg` through a headless browser and `iconutil`, and only needs running when the artwork changes.
+For distribution there is `scripts/bundle.sh <binary> <out-dir> [identity]`, which assembles `Mimi.app` around the same binary and the `mimi-speech` that stands beside it, gives it the icon and `LSUIElement`, signs the worker with no entitlements and then the bundle with the same entitlements as above. The bundle exists for one reason: TCC identifies a bundle by its identifier at a path that does not move, and a loose binary by its absolute path - which any package manager changes on every version, taking the microphone grant with it. The icon comes from `assets/AppIcon.icns`, which is committed; `scripts/icon.sh` regenerates it from `assets/icon.svg` through a headless browser and `iconutil`, and only needs running when the artwork changes.
 
 The bundle-only keys (`CFBundleExecutable`, `CFBundlePackageType`, `LSUIElement`, `CFBundleIconFile`) are deliberately absent from `Info.plist.template` and added by `bundle.sh`, because `build.rs` embeds that template into the bare binary and declaring a loose daemon an `APPL` bundle makes macOS treat it as a UI application.
 
@@ -230,7 +254,7 @@ Then install the LaunchAgent, which points at the executable you run `install` f
 
 That writes `~/Library/LaunchAgents/dev.pkarpovich.mimi.plist` with `RunAtLoad` and `KeepAlive`, and loads it with `launchctl bootstrap gui/<uid>`. Re-installing over a loaded agent replaces it: the old one is booted out, `install` waits for launchd to let go of it, then bootstraps the new one. The resolved path matters beyond tidiness: macOS derives what a process *is* from the path it was executed by, so a daemon started through the symlink is a bare binary to the system - a generic icon next to "mimi" in Control Center and in Privacy & Security, and a microphone grant tied to that path rather than to the bundle. Started from inside `Mimi.app` it is the app.
 
-Installed from the cask, `mimi install` is run once by hand after the first install; the cask itself never touches launchd. Upgrades need nothing: `brew upgrade` swaps the bundle, the running daemon notices within two seconds that its executable is no longer the file it started from, finishes any recording in progress, and exits - and launchd, which keeps the agent alive only while the bundle's own binary exists (`KeepAlive` with `PathState`), starts the new version. `brew uninstall` removes the bundle and the daemon retires the same way, with nothing left for launchd to restart; `brew uninstall --zap` also removes the agent plist, or run `mimi uninstall` first. The alternative, a cask that unloads and reloads the agent, is closed on both sides: an `uninstall launchctl:` stanza runs on every upgrade and takes the daemon down, and Homebrew 6 runs `postflight_steps` in a sandbox that cannot talk to launchd (measured: `launchctl bootstrap` is refused with `Bootstrap failed: 5` even with the real home directory declared writable).
+Installed from the cask, `mimi install` is run once by hand after the first install; the cask itself never touches launchd. Upgrades need nothing: `brew upgrade` swaps the bundle, the running daemon notices within two seconds that its executable is no longer the file it started from, finishes any recording in progress, and exits - and launchd, which keeps the agent alive only while the bundle's own binary exists (`KeepAlive` with `PathState`), starts the new version. `brew uninstall` removes the bundle and the daemon retires the same way, with nothing left for launchd to restart; `brew uninstall --zap` also removes the agent plist, or run `mimi uninstall` first. None of these removes a speech model you built: delete `~/Library/Application Support/mimi/models/gigaam-v4` yourself. The alternative, a cask that unloads and reloads the agent, is closed on both sides: an `uninstall launchctl:` stanza runs on every upgrade and takes the daemon down, and Homebrew 6 runs `postflight_steps` in a sandbox that cannot talk to launchd (measured: `launchctl bootstrap` is refused with `Bootstrap failed: 5` even with the real home directory declared writable).
 
 ```sh
 mimi uninstall
@@ -254,11 +278,11 @@ Grant whatever macOS prompts for on the first recorded session. If no prompt app
 
 ## Logs
 
-Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks, one line of ring buffer statistics per session (with the frames the live transcript missed), one line for the outcome of each live transcript, one event for each interrupted session recovery completes or leaves alone, one warning at start that names the `*.aac.partial` files without a start record - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
+Every event goes to stderr, so under the LaunchAgent the file to read is `~/Library/Logs/mimi.err.log`. `~/Library/Logs/mimi.log` is the agent's `StandardOutPath` and stays empty unless a completion-hook command writes to stdout. mimi logs its version at startup, then one event per session start, session end, device rebuild, rebuild failure, silence verdict and dropped ring blocks, one line of ring buffer statistics per session (with the frames the live transcript missed), one line for the outcome of each live transcript (the worker's own lines go to the same file and start with `mimi-speech:`, the reason a model did not open among them), one event for each interrupted session recovery completes or leaves alone, one warning at start that names the `*.aac.partial` files without a start record - and, with a hook configured, one per delivered recording and one per run that left a recording undelivered, naming why. `mimi --version` (or `-V`) prints the same version, which is what tells you whether an upgrade actually took.
 
 ## Development
 
-A Rust toolchain of 1.88 or newer (edition 2024 with let chains) and the Xcode command line tools have to be there already; `.mise.toml` carries the tasks, not a toolchain pin.
+A Rust toolchain of 1.92 or newer (the speech worker's ONNX Runtime bindings need it) and the Xcode command line tools have to be there already; `.mise.toml` carries the tasks, not a toolchain pin. The first build downloads a prebuilt ONNX Runtime into `~/Library/Caches/ort.pyke.io` and links it into `mimi-speech`.
 
 ```sh
 mise run check   # cargo fmt --check, clippy -D warnings, cargo test
@@ -266,6 +290,9 @@ mise run build
 mise run test
 mise run lint
 mise run fmt
+mise run speech-parity
 ```
+
+`speech-parity` checks the speech engine against the model's reference output. It needs the installed model, so it is not part of `check`.
 
 The Core Audio surface cannot be unit tested, so the decisions are pushed out of the unsafe code into pure functions that can be: buffer-layout interpretation, event diffing, allow-list matching, silence detection, rebuild decisions, file naming and plist rendering each have their own tests. `CLAUDE.md` carries the conventions the crate is built under.

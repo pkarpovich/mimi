@@ -20,6 +20,12 @@ if [ ! -x "$binary" ]; then
 	exit 1
 fi
 
+worker="$(dirname "$binary")/mimi-speech"
+if [ ! -x "$worker" ]; then
+	echo "$worker is not an executable" >&2
+	exit 1
+fi
+
 version=$(grep -m1 '^version' "$root/Cargo.toml" | cut -d'"' -f2)
 if [ -z "$version" ]; then
 	echo "no version in Cargo.toml" >&2
@@ -49,6 +55,7 @@ sed "s/__VERSION__/$version/g" "$root/Info.plist.template" > "$plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string AppIcon" "$plist"
 plutil -lint "$plist"
 cp "$binary" "$app/Contents/MacOS/mimi"
+cp "$worker" "$app/Contents/MacOS/mimi-speech"
 cp "$icon" "$app/Contents/Resources/AppIcon.icns"
 
 # The bundle is what makes a macOS permission durable: TCC identifies a bundle by
@@ -57,6 +64,13 @@ cp "$icon" "$app/Contents/Resources/AppIcon.icns"
 # rides with the signature, so the same command that stabilises the identity is
 # the one that grants the daemon its input.
 if [ -n "$identity" ]; then
+	codesign \
+		--force \
+		--timestamp \
+		--options runtime \
+		--identifier "$IDENTIFIER.speech" \
+		--sign "$identity" \
+		"$app/Contents/MacOS/mimi-speech"
 	codesign \
 		--force \
 		--timestamp \

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use speech_protocol::{Lines, Rate};
+use speech_protocol::{EXIT_NO_MODEL, Lines, Rate};
 use tracing::{info, warn};
 
 use crate::feed::{Entry, Feed, Outgoing};
@@ -21,6 +21,7 @@ const NICE: &str = "/usr/bin/nice";
 const NICENESS: &str = "10";
 const NOT_INVOKED: i32 = 126;
 const NOT_FOUND: i32 = 127;
+const NO_MODEL: i32 = EXIT_NO_MODEL as i32;
 const READ_LEN: usize = 8192;
 const IDLE: u64 = 0;
 
@@ -425,8 +426,10 @@ fn decide(cause: Option<Reason>, status: Option<ExitStatus>, fed: Fed, heard: He
     if let Some(reason) = cause {
         return Outcome::Incomplete(reason);
     }
-    if let Some(NOT_INVOKED | NOT_FOUND) = status.and_then(|status| status.code()) {
-        return Outcome::Incomplete(Reason::WorkerNotStarted);
+    match status.and_then(|status| status.code()) {
+        Some(NOT_INVOKED | NOT_FOUND) => return Outcome::Incomplete(Reason::WorkerNotStarted),
+        Some(NO_MODEL) => return Outcome::Incomplete(Reason::NoModel),
+        Some(_) | None => {}
     }
     match (heard, fed) {
         (Heard::Broken(reason), Fed::Delivered | Fed::Short(_))
@@ -876,6 +879,36 @@ pub(crate) mod tests {
 
         assert_ends(&dir, &running, Reason::WorkerExited);
         assert_eq!(tee.offer(block(0, FRAMES)), Offer::Gone);
+    }
+
+    #[test]
+    fn a_worker_that_exits_without_a_model_names_it() {
+        let dir = TempDir::new("no-model");
+        let (running, _tee) = quick(&dir, "exit 5");
+
+        assert_ends(&dir, &running, Reason::NoModel);
+    }
+
+    #[test]
+    fn a_missing_model_is_not_hidden_by_what_the_pipes_saw() {
+        let decided = |cause: Option<Reason>, fed: Fed| {
+            decide(
+                cause,
+                Some(ExitStatus::from_raw(5 << 8)),
+                fed,
+                Heard::Silent,
+            )
+        };
+        let no_model = Outcome::Incomplete(Reason::NoModel);
+
+        assert_eq!(decided(None, Fed::Short(Reason::WorkerExited)), no_model);
+        assert_eq!(decided(None, Fed::Delivered), no_model);
+        for cause in [Reason::Shutdown, Reason::Superseded] {
+            assert_eq!(
+                decided(Some(cause), Fed::Delivered),
+                Outcome::Incomplete(cause)
+            );
+        }
     }
 
     #[test]

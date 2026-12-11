@@ -27,6 +27,8 @@ jobs:
       - uses: jdx/mise-action@v4
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/Library/Caches/ort.pyke.io
 
       # A tag that disagrees with Cargo.toml would ship a binary whose version
       # nobody can trace back, and the cask would carry the wrong number.
