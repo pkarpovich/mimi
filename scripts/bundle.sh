@@ -85,6 +85,11 @@ case "$identity" in
 -)
 	codesign \
 		--force \
+		--identifier "$IDENTIFIER.speech" \
+		--sign - \
+		"$app/Contents/MacOS/mimi-speech"
+	codesign \
+		--force \
 		--entitlements "$root/mimi.entitlements" \
 		--identifier "$IDENTIFIER" \
 		--sign - \
