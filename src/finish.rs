@@ -130,6 +130,7 @@ mod tests {
             written: Written::Whole,
             dropped_blocks: 0,
             origin: Origin::Session,
+            participants: Vec::new(),
         }
     }
 

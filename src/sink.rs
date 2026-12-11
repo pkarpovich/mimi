@@ -16,6 +16,7 @@ use tracing::{info, warn};
 use crate::activity::BundleId;
 use crate::capture::Verdict;
 use crate::remux::{self, M4A_EXTENSION, Remuxed};
+use crate::tracks::Participant;
 use crate::writer::Written;
 
 const PARTIAL_EXTENSION: &str = "partial";
@@ -26,6 +27,9 @@ pub const AUDIO_EXTENSION: &str = "aac";
 
 /// SIDECAR_EXTENSION is what tells a recording's metadata apart from the recording itself.
 pub const SIDECAR_EXTENSION: &str = "json";
+
+/// TRACKS_EXTENSION names the folder that holds a recording's participant tracks.
+pub const TRACKS_EXTENSION: &str = "tracks";
 
 /// RECORDING_MODE keeps a meeting readable by the user who recorded it and nobody else.
 pub const RECORDING_MODE: u32 = 0o600;
@@ -49,6 +53,7 @@ pub struct Recording {
     pub written: Written,
     pub dropped_blocks: u64,
     pub origin: Origin,
+    pub participants: Vec<Participant>,
 }
 
 /// Origin is whether the session that recorded a file ended it, or a later start had to.
@@ -364,8 +369,19 @@ struct Sidecar {
     dropped_blocks: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     recovered: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    participants: Vec<SidecarParticipant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     on_complete: Option<OnComplete>,
+}
+
+#[derive(Debug, Serialize, PartialEq)]
+struct SidecarParticipant {
+    track: String,
+    name: Option<String>,
+    file: String,
+    offset_ms: i64,
+    seconds: f64,
 }
 
 fn none_dropped(blocks: &u64) -> bool {
@@ -387,6 +403,7 @@ fn sidecar(recording: &Recording, completed: &Path, on_complete: Option<OnComple
         written,
         dropped_blocks,
         origin,
+        participants,
     } = recording;
     let recovered = match origin {
         Origin::Session => false,
@@ -405,6 +422,27 @@ fn sidecar(recording: &Recording, completed: &Path, on_complete: Option<OnComple
         Some(file) => file.to_string_lossy().into_owned(),
         None => String::new(),
     };
+    let stem = match completed.file_stem() {
+        Some(stem) => stem.to_string_lossy().into_owned(),
+        None => String::new(),
+    };
+    let mut described = Vec::new();
+    for Participant {
+        track,
+        name,
+        file,
+        offset_ms,
+        seconds,
+    } in participants
+    {
+        described.push(SidecarParticipant {
+            track: track.clone(),
+            name: name.clone(),
+            file: format!("{stem}.{TRACKS_EXTENSION}/{file}"),
+            offset_ms: *offset_ms,
+            seconds: *seconds,
+        });
+    }
     Sidecar {
         file,
         started_at: started_at.to_rfc3339_opts(SecondsFormat::Secs, false),
@@ -423,6 +461,7 @@ fn sidecar(recording: &Recording, completed: &Path, on_complete: Option<OnComple
         write_failed,
         dropped_blocks: *dropped_blocks,
         recovered,
+        participants: described,
         on_complete,
     }
 }
@@ -579,6 +618,12 @@ fn remove(path: &Path) -> Removal {
 
 fn start_record_path(dir: &Path, stem: &str) -> PathBuf {
     dir.join(format!("{stem}.{SIDECAR_EXTENSION}.{PARTIAL_EXTENSION}"))
+}
+
+/// tracks_dir is the folder beside an in-progress recording that its participant tracks go in.
+pub fn tracks_dir(partial: &Path) -> Option<PathBuf> {
+    let (dir, stem) = claimed(partial)?;
+    Some(dir.join(format!("{stem}.{TRACKS_EXTENSION}")))
 }
 
 fn partial_path(dir: &Path, stem: &str) -> PathBuf {
@@ -743,6 +788,7 @@ mod tests {
             written: Written::Whole,
             dropped_blocks: 0,
             origin: Origin::Session,
+            participants: Vec::new(),
         }
     }
 
@@ -1221,6 +1267,66 @@ mod tests {
             13,
             "the hook adds one field and nothing else"
         );
+    }
+
+    #[test]
+    fn a_sidecar_lists_participant_tracks_from_the_folder_beside_it() {
+        let mut recording = recording(PathBuf::from("/tmp/x.aac.partial"));
+        recording.participants = vec![
+            Participant {
+                track: "101334367".to_owned(),
+                name: Some("Ann".to_owned()),
+                file: "101334367.m4a".to_owned(),
+                offset_ms: 18_800,
+                seconds: 473.7,
+            },
+            Participant {
+                track: "3266070979".to_owned(),
+                name: None,
+                file: "3266070979.aac".to_owned(),
+                offset_ms: -250,
+                seconds: 227.8,
+            },
+        ];
+        let described = serde_json::to_value(sidecar(
+            &recording,
+            Path::new("/tmp/2026-08-30T14-32-05-thebrowser.m4a"),
+            None,
+        ))
+        .expect("serialize the sidecar");
+        assert_eq!(
+            described["participants"],
+            serde_json::json!([
+                {
+                    "track": "101334367",
+                    "name": "Ann",
+                    "file": "2026-08-30T14-32-05-thebrowser.tracks/101334367.m4a",
+                    "offset_ms": 18_800,
+                    "seconds": 473.7,
+                },
+                {
+                    "track": "3266070979",
+                    "name": null,
+                    "file": "2026-08-30T14-32-05-thebrowser.tracks/3266070979.aac",
+                    "offset_ms": -250,
+                    "seconds": 227.8,
+                },
+            ])
+        );
+        assert_eq!(
+            described["file"], "2026-08-30T14-32-05-thebrowser.m4a",
+            "the recording's own file is still the one the hook delivers"
+        );
+        assert_eq!(described.as_object().expect("an object").len(), 13);
+    }
+
+    #[test]
+    fn the_tracks_folder_sits_beside_the_recording_under_its_stem() {
+        assert_eq!(
+            tracks_dir(Path::new("/r/2026-08-30T14-32-05-zoom-2.aac.partial")),
+            Some(PathBuf::from("/r/2026-08-30T14-32-05-zoom-2.tracks"))
+        );
+        assert_eq!(tracks_dir(Path::new("/r/done.aac")), None);
     }
 
     #[test]

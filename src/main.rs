@@ -9,13 +9,17 @@ mod config;
 mod executable;
 mod finish;
 mod hook;
+mod identity;
 mod instance;
 mod macos;
+mod provider;
 mod remux;
 mod service;
 mod session;
 mod sink;
 mod speech;
+mod tracks;
+mod window;
 mod writer;
 
 use std::path::PathBuf;
@@ -34,11 +38,10 @@ use crate::config::Config;
 use crate::executable::Executable;
 use crate::finish::Deferred;
 use crate::hook::HookSettings;
-use crate::session::{Settings, Shutdown};
+use crate::session::{Alongside, Settings, Shutdown};
 use crate::sink::{CompletionHook, LocalFolder};
+use crate::window::Channels;
 
-const AGGREGATE_NAME: &str = "mimi";
-const AGGREGATE_UID: &str = "dev.pkarpovich.mimi.aggregate";
 const HOOK_RETRY_BASE: Duration = Duration::from_secs(60);
 const HOOK_RETRY_CAP: Duration = Duration::from_secs(1800);
 const EXECUTABLE_POLL: Duration = Duration::from_secs(2);
@@ -239,16 +242,20 @@ fn run() -> ExitCode {
         Some(_) => CompletionHook::Configured,
         None => CompletionHook::Absent,
     };
+    let tracks = tracks::spawn();
+    let messages = tracks.messages();
     let interval = Duration::from_millis(poll_interval_ms.into());
     let devices = Devices {
         input: None,
         output: None,
         sample_rate: None,
     };
-    let mut capture = Tap::new(CaptureConfig::new(AGGREGATE_NAME, AGGREGATE_UID));
     let (events, incoming) = mpsc::channel();
     let (stop, stopped) = mpsc::channel();
-    thread::spawn(move || poller::poll(&CoreAudio::live(), interval, stopped, events));
+    thread::spawn({
+        let events = events.clone();
+        move || poller::poll(&CoreAudio::live(), interval, stopped, events)
+    });
 
     let recovery = thread::spawn({
         let folder = folder.clone();
@@ -267,41 +274,58 @@ fn run() -> ExitCode {
         completion_hook,
     };
 
-    run_until_exit(
-        sink,
-        &shutdown,
-        |sink| {
-            session::run(
-                settings,
-                devices,
-                &mut capture,
-                sink,
-                &mut transcripts,
-                incoming,
-                &shutdown,
-            );
-            transcripts
-        },
-        |transcripts| {
-            if let Some(transcripts) = transcripts {
-                transcripts.close();
-            }
-        },
-        Deferred::join,
-        || {
-            if recovery.join().is_err() {
-                error!("the recovery of interrupted sessions panicked");
-            }
-        },
-        || {
-            if let Some(hook) = hook {
-                hook.join();
-            }
-        },
-    );
+    let (shell, remote) = window::shell();
+    let sessions = thread::spawn(move || {
+        let _remote = remote;
+        let mut capture = Tap::new(CaptureConfig::new(
+            identity::NAME,
+            format!("{}.aggregate", identity::IDENTIFIER),
+        ));
+        run_until_exit(
+            sink,
+            &shutdown,
+            |sink| {
+                session::run(
+                    settings,
+                    devices,
+                    &mut capture,
+                    sink,
+                    Alongside {
+                        tracks: &tracks,
+                        transcripts: &mut transcripts,
+                    },
+                    incoming,
+                    &shutdown,
+                );
+                transcripts
+            },
+            |transcripts| {
+                if let Some(transcripts) = transcripts {
+                    transcripts.close();
+                }
+            },
+            Deferred::join,
+            || {
+                if recovery.join().is_err() {
+                    error!("the recovery of interrupted sessions panicked");
+                }
+            },
+            || {
+                if let Some(hook) = hook {
+                    hook.join();
+                }
+            },
+        );
+    });
+    shell.run(Channels { events, messages });
+
+    let finished = sessions.join();
     drop(unwatch);
     drop(stop);
-    ExitCode::SUCCESS
+    match finished {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
 }
 
 fn run_until_exit<S, T>(

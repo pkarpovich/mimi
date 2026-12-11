@@ -19,6 +19,8 @@ It is the companion of [nikki](https://github.com/pkarpovich/nikki) - 日記, "d
 - One ADTS AAC file per session, stereo, at a fixed sample rate (24000 Hz by default).
 - Left channel: your microphone. Right channel: the system audio mixdown of the other participants.
 - One JSON sidecar per session, carrying what the recording was.
+- For a meeting opened in mimi's own window: one mono file per remote participant, in a
+`<recording>.tracks` folder beside the recording, listed in the sidecar as `participants`.
 
 The container is deliberate. ADTS frames are self-synchronising and carry no index, so a file left behind by a crash or a `kill -9` is still playable up to the point it stopped. That guarantee only holds because recording writes directly into `output_dir` - never into a temporary directory that a later move would depend on.
 
@@ -36,6 +38,20 @@ does not wait for the next take.
 session ends normally instead of hanging.
 
 A device change - AirPods dying and AirPods Max taking over, or AirPods switching into headset mode and changing sample rate - rebuilds the capture **without closing the file**. The recording continues into the same artifact; the gap is the hardware settling time.
+
+## The meeting window
+
+A system mixdown cannot tell the remote participants apart. A meeting page can: it receives each of them as a separate stream. So mimi is also a small browser for meetings. Its bundle declares the `http` and `https` schemes, and a link that macOS hands to it opens in a window of its own when a provider claims the link. Google Meet is the only provider so far.
+
+```sh
+open -a Mimi https://meet.google.com/abc-defg-hij
+```
+
+To make this the normal path, point a link router at mimi for the meeting addresses you use. A link no provider claims is logged and dropped.
+
+The open window starts a session the same way a meeting application does, and closing it ends the session after `stop_grace_seconds`. The stereo recording is written as always. While the call runs, the page's script also sends the audio of every remote participant to mimi, and each one becomes a mono AAC file in `<recording>.tracks/`. The sidecar lists them with the name the meeting showed, the file, and `offset_ms` from the start of the recording. A session that received no participant audio leaves no folder.
+
+The window keeps its own site data, so you sign in to your account once, inside the window. The session lasts as long as the window is open: close the window when the meeting is over.
 
 ## Where the files land
 
@@ -273,6 +289,7 @@ mimi carries `NSMicrophoneUsageDescription` and `NSAudioCaptureUsageDescription`
 - **Microphone** access, to record your side of the meeting.
 - **Audio capture** for the Core Audio process tap, to record the other participants. This is the
 audio-only API; mimi deliberately does not use ScreenCaptureKit, which would demand the broader screen-recording permission.
+- **Camera** access, only when a meeting in mimi's window turns your camera on.
 
 Grant whatever macOS prompts for on the first recorded session. If no prompt appears and the recordings come out silent, that is the silence check firing and the permission state is what to look at first.
 
@@ -294,5 +311,13 @@ mise run speech-parity
 ```
 
 `speech-parity` checks the speech engine against the model's reference output. It needs the installed model, so it is not part of `check`.
+
+To try a build beside the installed release, there is a preview channel:
+
+```sh
+mise run install-preview   # builds Mimi Preview.app, copies it to /Applications, loads its agent
+```
+
+The preview is the same daemon under its own name and bundle identifier (`dev.pkarpovich.mimi.preview`), with its own lock, launchd agent, logs (`~/Library/Logs/mimi-preview.err.log`) and configuration (`~/.config/mimi-preview/config.toml`). Give it a configuration whose `meeting_bundle_prefixes` do not overlap with the release daemon's, or both record the same meeting. The bundle is signed ad hoc, so macOS asks for its permissions again after every rebuild.
 
 The Core Audio surface cannot be unit tested, so the decisions are pushed out of the unsafe code into pure functions that can be: buffer-layout interpretation, event diffing, allow-list matching, silence detection, rebuild decisions, file naming and plist rendering each have their own tests. `CLAUDE.md` carries the conventions the crate is built under.

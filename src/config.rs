@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use thiserror::Error;
 
-const CONFIG_RELATIVE_PATH: &str = ".config/mimi/config.toml";
+use crate::identity;
+
 const DEFAULT_OUTPUT_DIR: &str = "Recordings/mimi";
 const DEFAULT_SAMPLE_RATE: u32 = 24_000;
 const DEFAULT_BIT_RATE: u32 = 96_000;
@@ -103,9 +104,16 @@ struct ConfigFile {
     live_transcript: Option<bool>,
 }
 
-/// load reads `{home}/.config/mimi/config.toml`, falling back to the defaults when it is absent.
+/// path is where the configuration file lives under a home directory.
+pub fn path(home: &Path) -> PathBuf {
+    home.join(".config")
+        .join(identity::NAME)
+        .join("config.toml")
+}
+
+/// load reads the configuration file, falling back to the defaults when it is absent.
 pub fn load(home: &Path) -> Result<Config, ConfigError> {
-    let path = home.join(CONFIG_RELATIVE_PATH);
+    let path = path(home);
     let contents = match fs::read_to_string(&path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
@@ -331,7 +339,7 @@ mod tests {
 
         fn write_config(&self, contents: &str) {
             let Self(path) = self;
-            let path = path.join(CONFIG_RELATIVE_PATH);
+            let path = super::path(path);
             fs::create_dir_all(path.parent().expect("config parent")).expect("create config dir");
             fs::write(path, contents).expect("write config");
         }
@@ -694,7 +702,7 @@ live_transcript = true
     #[test]
     fn unreadable_config_path_is_a_read_error() {
         let home = TempHome::new();
-        let path = home.path().join(CONFIG_RELATIVE_PATH);
+        let path = super::path(home.path());
         fs::create_dir_all(&path).expect("create a directory where the file belongs");
         let error = load(home.path()).expect_err("read error");
         match error {

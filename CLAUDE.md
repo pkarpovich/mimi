@@ -6,6 +6,7 @@ Conventions this crate is built under. Everything here was established by measur
 
 ```
 src/main.rs             CLI entry: run | install | uninstall | --check-config
+src/identity.rs         the name and bundle identifier of the build channel: release or preview
 src/plist.rs            Info.plist template rendering (reached by build.rs through include!)
 src/config.rs           TOML config, defaults, validation
 src/activity/mod.rs     ActivitySource and DeviceSource traits, AudioProcess, ActivityEvent
@@ -26,11 +27,20 @@ src/sink/recover.rs     completion of the sessions a dead daemon left, pure reco
 src/finish.rs           the deferred sink: the finisher thread
 src/speech.rs           the live transcript switch: the worker beside the executable, its model directory, the registry
 src/hook.rs             completion-hook thread: sidecar ledger, shell run, retry
+src/window.rs           the meeting window: event loop, link handling, the page's message channel
+src/provider/mod.rs     Provider trait, the list of providers, which one claims a link
+src/provider/meet.rs    Google Meet: the links it claims, its user agent
+src/provider/meet.js    the script injected into Meet pages, one audio track per remote participant
+src/tracks/mod.rs       participant tracks: the thread that owns one mono file per page track
+src/tracks/message.rs   pure parsing of what the meeting page posts, base64, refusal throttle
+src/tracks/place.rs     pure placement of a block on its track, the session timeline, file names
 src/executable.rs       the running binary's identity, and the watch that retires the daemon when it is swapped
 src/service.rs          launchd agent install/uninstall
 src/instance.rs         the advisory single-instance lock
 src/macos/mod.rs        raw Core Audio property helpers                              (unsafe)
 src/macos/audiofile.rs  AudioFile open/create/packet copy for the remux              (unsafe)
+src/macos/menu.rs       the application menu the meeting window needs                (unsafe)
+src/macos/page.rs       ending a meeting page when its window goes                   (unsafe)
 
 crates/speech-protocol/src/lib.rs      record header, limits, lanes, millis
 crates/speech-protocol/src/hello.rs    the hello payload
@@ -63,7 +73,7 @@ crates/speech-host/src/registry.rs     one running and one retiring supervisor, 
 
 ## Unsafe containment
 
-`unsafe` lives in exactly three places: `src/macos/`, `src/capture/tap.rs` and `src/writer.rs` - the code that touches Core Audio and AudioToolbox directly. Nothing above them sees a raw pointer. The check is a grep, and it is part of the definition of done:
+`unsafe` lives in exactly three places: `src/macos/`, `src/capture/tap.rs` and `src/writer.rs` - the code that touches Core Audio, AudioToolbox, AppKit and WebKit directly. Nothing above them sees a raw pointer. The check is a grep, and it is part of the definition of done:
 
 ```sh
 ! grep -rn 'unsafe' src --include='*.rs' | grep -vE '^src/(macos/|capture/tap\.rs|writer\.rs)'
@@ -183,6 +193,8 @@ Two rates exist and they are not interchangeable. The rate the **writer** works 
 
 Every device sample the run loop holds comes from the poller, including the first one. The poller announces its own baseline as a `DevicesChanged` before its first pass, and `main` starts the loop from an unset `Devices` rather than sampling Core Audio itself. A sample taken on another thread before the poller existed can already be stale by the time the poller sets its baseline, and nothing would ever correct it: the poller emits a change, not a state, so a change inside that window is one the loop never hears about, and the first session would be built on devices that are gone.
 
+The rate can also move under a running capture with no event from the poller. Measured in the first meeting recorded through the window, with AirPods as both default devices: the session started before anything held the microphone, the aggregate reported 48000 Hz on two readings 25 ms apart, and mimi's own `AudioDeviceStart` then put the AirPods into headset mode. The poller emitted no `DevicesChanged`, capture was never rebuilt, and a session of 483 s became a file of 239 s that plays at double speed. A meeting application never produces this order, because it holds the microphone before mimi builds anything. So the run loop calls `Capture::refresh` on every pass while a session is open. `drift` compares a fresh reading of the aggregate with the published rate, and once two consecutive readings agree on another rate the tap publishes it under a new generation, which the IOProc reads from an atomic and stamps on its blocks. Capture is not rebuilt for this: the same recording shows both tracks stayed valid across the switch, and a rebuild releases the microphone, which lets the AirPods fall back and run the same race again.
+
 ## `tapautostart` is 0
 
 `kAudioAggregateDeviceTapAutoStartKey` is a start gate, not a convenience. Measured twice: with the key set to 1 and an aggregate whose only source is the tap, no buffer ever arrives while nothing is playing - `AudioDeviceStart` returns 0 and the IOProc never fires. With the key set to 0 and the same composition, the first buffer arrives after 55 ms. Setting it to 1 makes capture depend on somebody else producing audio first, which is exactly the wrong dependency for a recorder.
@@ -203,7 +215,7 @@ That `Io` input is only reachable if somebody asks again, and the poller emits `
 
 ## Format generations, and why the writer resamples
 
-The ring's blocks carry a **format generation**, a counter incremented on every capture build. The writer decides what to do from the generation of the block it is about to write, so blocks captured at the old rate are handled at the old rate. Without that, blocks queued at 24000 Hz would be converted as if they were 48000 Hz at the exact moment the default device changes.
+The ring's blocks carry a **format generation**, a counter incremented on every capture build and on every rate `refresh` finds changed. The writer decides what to do from the generation of the block it is about to write, so blocks captured at the old rate are handled at the old rate. Without that, blocks queued at 24000 Hz would be converted as if they were 48000 Hz at the exact moment the default device changes.
 
 `ExtAudioFile` refuses a *different* client format once writing has started - probed directly: the first `kExtAudioFileProperty_ClientDataFormat` succeeds, re-applying the same rate succeeds, but a different rate returns `-66565` (`kExtAudioFileError_InvalidOperationOrder`) and every later write fails too. So the client format is established by the first block and stands for the life of the file; a later generation captured at another rate is **resampled onto it** instead. The silence detector and the resampler both reset on a generation change, which is the rebuild boundary the writer can see.
 
@@ -280,6 +292,44 @@ The resolved path is then walked to the root, because judging the leaf alone jud
 **The child is its own process group and is killed as one.** `Command::process_group(0)` makes it the group leader, and on the timeout - or on shutdown - `macos::kill_process_group` sends `SIGKILL` to the group, then the child is reaped. Killing the `sh` alone would leave whatever it spawned running, so the test that covers the timeout runs `sleep 31337 & sleep 31337` and asserts through `pgrep` that neither process is left behind. The wrapper lives in `src/macos/mod.rs` next to `user_id()` so `src/hook.rs` stays free of `unsafe`.
 
 **Shutdown drops the queue, not the work.** `ShellRunner` watches the same `Shutdown` flag inside its poll loop, so the join in `main` is bounded by one 200 ms tick rather than by `on_complete_timeout_seconds`. Nothing is flushed on the way out: every job that was not marked done is still `pending` on disk, and the next start's scan finds it.
+
+## The meeting window is a second microphone holder
+
+mimi is also a browser for meetings. The bundle declares the `http` and `https` schemes, so a link router can send meeting links to it, and macOS hands such a link to the daemon that is already running. Measured with the launchd-started preview: `open -a "Mimi Preview" <link>` reaches the running process as tao's `Event::Opened`, and no second copy starts. The link opens in a `wry` window on WebKit, and the page's script takes one audio track per remote participant.
+
+The window does not replace the recording, it starts it. `window` sends `WindowOpened` and `WindowClosed` into the same channel the poller writes to, and `Decider` counts the open window as one more holder: it starts a session, keeps it while a native meeting application comes and goes, and closing it ends the session through the same grace period. The allow-list cannot do this job. Measured in a live Meet call: the process that holds the microphone for a WebKit window is `com.apple.WebKit.GPU`, which is the name Safari's own meetings carry too, so no prefix tells mimi's window from Safari.
+
+The session runs while the window is open, not while the page says a call is on. The stereo recording is the safety net for the participant tracks, and a safety net that waits for a signal from the injected script fails together with it.
+
+Closing the window does not end the page, so `Meeting` ends it. Measured on the first day of use: a window closed at 10:02 left its page process running, and 4 h 40 min later that page still held the camera. Reproduced apart from mimi, with a `wry` web view on a page that captures through WebKit's mock devices: after the view and its window were dropped the page went on answering with both tracks live for as long as the process ran, and the view object was still on the heap. wry's drop removes the message handler and takes the view out of its superview, and the page ends only when WebKit deallocates the view, which a drop cannot promise. What held the view was not established. So `Drop for Meeting` calls `macos::page::end`, which sends the view `_close`: in the same reproduction the page's last request is the one before the drop and its process is gone 12 s later, while the view object is still held. It sits in `Drop` because a second link replaces the meeting without passing through `close`. `_close` is not public API, so `end` asks the class first and answers `Unsupported` rather than raising, and the window logs that the page can outlive it. A navigation to `about:blank` issued right before the drop was tried first and never lands.
+
+`session::run` has its own thread and the main thread runs the event loop, because AppKit accepts nothing else. That split is also what keeps the window alive on a first run. Measured: with the microphone prompt unanswered the session thread sits inside `AudioDeviceCreateIOProcIDWithBlock` for as long as the prompt is on screen. On the main thread that wait would freeze the window the user needs to answer the page's own prompts. The session thread owns a `Remote`, and dropping it - at the end of the run loop or in a panic - ends the event loop, so the process never outlives its session loop as a window with nothing behind it.
+
+A provider is a trait, `provider::Provider`: the links it claims, the user agent it needs, the script for its pages. Adding a service is one implementation and one entry in `providers()`. A link no provider claims is logged and dropped. It is not passed on to the default browser, because the user's link router may be what sent it here, and passing it on is a loop.
+
+The rest of the window's shape is measured or forced, not chosen:
+
+- The user agent is Safari's, with the version of the installed Safari. Google's sign-in works in the window with it (measured), and Meet serves the client whose audio the script was written against.
+- The site store has a fixed identifier, so a sign-in survives restarts. WebKit keeps the store per bundle, so the preview has its own sign-in.
+- The script goes into every frame, and so does the message handler. `window::from_provider` therefore accepts a message only from a frame whose address the provider claims: an advertising frame inside the page can post, and its posts are dropped.
+- tao installs no menu, and without an Edit menu Cmd-C and Cmd-V never reach a sign-in form. `macos::menu` installs one. It has no Quit item: terminating the application would end the daemon in the middle of a session.
+- The application is an accessory while no window is open and a regular application while one is, so the meeting has a Dock icon and the idle daemon does not.
+
+## The preview channel
+
+`cargo build --features preview` builds the same daemon as another application. `identity::NAME` and `identity::IDENTIFIER` change, and everything that has to be unique on a machine follows from those two: the instance lock, `~/.config/mimi-preview/config.toml`, the log files, the aggregate device's name and UID, the launchd label and the bundle identifier. `scripts/preview.fish --install` assembles `Mimi Preview.app` through `scripts/bundle.sh --preview`, signs it ad hoc, copies it to `/Applications` and loads its agent. The released `Mimi.app` is not touched and keeps running.
+
+Two things follow from running both. The preview needs a configuration of its own: with the defaults its `meeting_bundle_prefixes` are the release daemon's, and one native meeting is recorded twice. And the ad hoc signature changes with every build, so macOS asks for the microphone, the audio capture and the camera again after each install.
+
+## Participant tracks are laid on the session's timeline, not the page's
+
+A meeting page posts each remote participant's audio as `pcm` blocks whose `pos` counts frames at 48 kHz from the page's own `epoch`. `tracks` turns that into frames from the session's `started_at` by one shift, `(epoch - started_at) * 48`, recomputed whenever either changes. A page that reloads mid-meeting announces a new epoch and its new positions land on the same session scale instead of restarting at zero, which would otherwise be dropped as overlap.
+
+The page sends no silence. A gap between blocks of one track is filled with zeros up to twelve hours; a block further out than that is refused rather than honoured, because a bogus `pos` would otherwise encode silence without bound. The limit is the length of the longest session, not of a pause: a refused block leaves the end of its track where it was, so every later block of that participant is refused too, and with a limit of one hour somebody who spoke at the start of a long meeting and again at its end lost the end. A block that reaches back over what a track has already written keeps only its new frames.
+
+`begin` runs for every session, the ones a native application started included, so the `<stem>.tracks` folder is created on the first accepted block and never in `begin`: a session that received no participant audio leaves no folder and lists nobody. Each track is claimed with `create_new` at `RECORDING_MODE` before `ExtAudioFile` opens it with `EraseFile`, which keeps that mode. Tracks are written as ADTS for the same reason the recording is - a crash leaves a file that plays - and remuxed to m4a in `finish`; a track whose file did not close is left out, and one whose remux failed is listed as the `.aac` it stayed.
+
+A track's file is mono at 48 kHz in both the client and the file format, set once at creation, so none of the generation and resampling machinery of the recording applies. The sidecar lists participants beside the recording, never in place of it: `file` and every rule of the completion hook are untouched, and the hook command is not handed the tracks.
 
 ## The agent runs the executable inside the bundle
 

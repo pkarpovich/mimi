@@ -210,6 +210,7 @@ impl LocalFolder {
             written: Written::Failed,
             dropped_blocks: 0,
             origin: Origin::Recovery,
+            participants: Vec::new(),
         };
         match self.complete(&recording, lease, step, hook) {
             Ok(()) => info!("{stem} was recovered after an interrupted session"),

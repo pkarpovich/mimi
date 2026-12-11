@@ -689,6 +689,7 @@ mod tests {
     use crate::activity::BundleId;
     use crate::capture::Verdict;
     use crate::sink::{Lease, LocalFolder, Origin, Recording, Sink, file_stem};
+    use crate::tracks::Participant;
     use crate::writer::Written;
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
@@ -1370,6 +1371,13 @@ mod tests {
             written: Written::Whole,
             dropped_blocks: 0,
             origin: Origin::Session,
+            participants: vec![Participant {
+                track: "101334367".to_owned(),
+                name: Some("Ann".to_owned()),
+                file: "101334367.m4a".to_owned(),
+                offset_ms: 18_800,
+                seconds: 473.7,
+            }],
         };
         LocalFolder::new(Some(sender))
             .accept(recording, Lease::Absent)
@@ -1415,6 +1423,11 @@ mod tests {
                 "state": "done",
                 "at": delivered_at().to_rfc3339_opts(SecondsFormat::Secs, false),
             })
+        );
+        assert_eq!(
+            after["participants"][0]["file"],
+            format!("{stem}.tracks/101334367.m4a"),
+            "the participant tracks are listed beside the recording, not in place of it"
         );
         assert_eq!(job_for(&sidecar), None);
     }

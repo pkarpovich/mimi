@@ -21,6 +21,7 @@ use crate::capture::{
 };
 use crate::config::BundlePrefix;
 use crate::sink::{self, CompletionHook, Lease, Locks, Origin, Recording, Sink, StartRecord};
+use crate::tracks::{TrackSession, Tracking};
 use crate::writer::{self, CHANNELS, Finished, Writer, WriterSettings, Written};
 
 const IDLE_TICK: Duration = Duration::from_millis(200);
@@ -137,16 +138,26 @@ enum Recovery {
     Rebuild,
 }
 
+/// Alongside is what a session starts beside its recording: participant tracks and a transcript.
+pub struct Alongside<'a, K, T> {
+    pub tracks: &'a K,
+    pub transcripts: &'a mut T,
+}
+
 /// run drives sessions until the events end or a shutdown is requested.
-pub fn run(
+pub fn run<K: Tracking, T: Transcripts>(
     settings: Settings,
     devices: Devices,
     capture: &mut impl Capture,
     sink: &impl Sink,
-    transcripts: &mut impl Transcripts,
+    alongside: Alongside<'_, K, T>,
     events: Receiver<ActivityEvent>,
     shutdown: &Shutdown,
 ) {
+    let Alongside {
+        tracks,
+        transcripts,
+    } = alongside;
     let Settings {
         output_dir,
         prefixes,
@@ -183,8 +194,14 @@ pub fn run(
         for command in decider.observe(&event, now) {
             match command {
                 SessionCommand::Start(start) => {
-                    session =
-                        start_session(capture, &devices, &mut output, transcripts, start.clone());
+                    session = start_session(
+                        capture,
+                        tracks,
+                        &devices,
+                        &mut output,
+                        transcripts,
+                        start.clone(),
+                    );
                     recovery = match &session {
                         Some(_) => Recovery::None,
                         None => Recovery::Start(start),
@@ -192,13 +209,14 @@ pub fn run(
                 }
                 SessionCommand::Stop => {
                     recovery = Recovery::None;
-                    finish_session(capture, sink, &output, session.take());
+                    finish_session(capture, sink, tracks, &output, session.take());
                 }
             }
         }
 
         match event {
             ActivityEvent::InputTaken(_) | ActivityEvent::InputReleased(_) => {}
+            ActivityEvent::WindowOpened { provider: _ } | ActivityEvent::WindowClosed => {}
             ActivityEvent::Tick => {}
             ActivityEvent::DevicesChanged(sampled) => {
                 devices = sampled;
@@ -214,10 +232,17 @@ pub fn run(
             }
         }
 
+        if session.is_some()
+            && let Some(rate) = capture.refresh()
+        {
+            info!("capture now delivers at {rate} Hz on the same devices");
+        }
+
         if now >= recover_at {
             recover_at = now + RECOVERY;
             recover(
                 capture,
+                tracks,
                 &devices,
                 &mut output,
                 transcripts,
@@ -227,11 +252,12 @@ pub fn run(
         }
     }
 
-    finish_session(capture, sink, &output, session.take());
+    finish_session(capture, sink, tracks, &output, session.take());
 }
 
 fn start_session(
     capture: &mut impl Capture,
+    tracks: &impl Tracking,
     devices: &Devices,
     output: &mut Output,
     transcripts: &mut impl Transcripts,
@@ -300,6 +326,13 @@ fn start_session(
         capture.tracks(),
         partial.display()
     );
+    match sink::tracks_dir(&partial) {
+        Some(dir) => tracks.begin(TrackSession { dir, started_at }),
+        None => warn!(
+            "{} names no folder for participant tracks",
+            partial.display()
+        ),
+    }
     Some(Session {
         partial,
         lease,
@@ -313,6 +346,7 @@ fn start_session(
 fn finish_session(
     capture: &mut impl Capture,
     sink: &impl Sink,
+    tracks: &impl Tracking,
     output: &Output,
     session: Option<Session>,
 ) {
@@ -382,6 +416,7 @@ fn finish_session(
         written,
         dropped_blocks: dropped,
         origin: Origin::Session,
+        participants: tracks.finish(),
     };
     let Err(failure) = sink.accept(recording, lease) else {
         info!("session ended after {succeeded} rebuilds and {failed} exhausted ones");
@@ -392,6 +427,7 @@ fn finish_session(
 
 fn recover(
     capture: &mut impl Capture,
+    tracks: &impl Tracking,
     devices: &Devices,
     output: &mut Output,
     transcripts: &mut impl Transcripts,
@@ -401,7 +437,8 @@ fn recover(
     match recovery {
         Recovery::None => {}
         Recovery::Start(start) => {
-            let Some(started) = start_session(capture, devices, output, transcripts, start.clone())
+            let Some(started) =
+                start_session(capture, tracks, devices, output, transcripts, start.clone())
             else {
                 return;
             };
@@ -454,6 +491,7 @@ mod tests {
     use crate::macos::{self, Lock};
     use crate::sink::LocalFolder;
     use crate::sink::SinkError;
+    use crate::tracks::Participant;
 
     static NEXT_DIR: AtomicU32 = AtomicU32::new(0);
 
@@ -489,6 +527,7 @@ mod tests {
         failure: Option<(CaptureError, usize)>,
         start_failure: Option<(CaptureError, usize)>,
         attempts: Arc<AtomicUsize>,
+        refreshes: Arc<AtomicUsize>,
         overrun: Overrun,
     }
 
@@ -508,6 +547,7 @@ mod tests {
                 failure: failure.map(|failure| (failure, usize::MAX)),
                 start_failure: None,
                 attempts: Arc::new(AtomicUsize::new(0)),
+                refreshes: Arc::new(AtomicUsize::new(0)),
                 overrun: Overrun::None,
             }
         }
@@ -588,6 +628,11 @@ mod tests {
             Err(failure)
         }
 
+        fn refresh(&mut self) -> Option<f64> {
+            self.refreshes.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+
         fn sample_rate(&self) -> Option<f64> {
             None
         }
@@ -637,6 +682,22 @@ mod tests {
             let _ = entered.send(());
             let _ = gate.recv();
             Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeTracks {
+        begun: Mutex<Vec<TrackSession>>,
+        participants: Vec<Participant>,
+    }
+
+    impl Tracking for FakeTracks {
+        fn begin(&self, session: TrackSession) {
+            self.begun.lock().expect("the begun sessions").push(session);
+        }
+
+        fn finish(&self) -> Vec<Participant> {
+            self.participants.clone()
         }
     }
 
@@ -701,7 +762,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &mut transcripts,
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut transcripts,
+            },
             incoming,
             &shutdown,
         );
@@ -744,7 +808,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &mut transcripts,
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut transcripts,
+            },
             incoming,
             &shutdown,
         );
@@ -782,7 +849,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut transcripts,
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut transcripts,
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -935,6 +1005,17 @@ mod tests {
         };
         let mut capture = FakeCapture::new(None);
         let sink = FakeSink::default();
+        let participant = Participant {
+            track: "101334367".to_owned(),
+            name: Some("Ann".to_owned()),
+            file: "101334367.m4a".to_owned(),
+            offset_ms: 1000,
+            seconds: 2.0,
+        };
+        let tracks = FakeTracks {
+            begun: Mutex::new(Vec::new()),
+            participants: vec![participant.clone()],
+        };
         let shutdown = Shutdown::new();
         let (events, incoming) = mpsc::channel();
         let (stop, stopped) = mpsc::channel();
@@ -947,7 +1028,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &tracks,
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -977,6 +1061,7 @@ mod tests {
             written,
             dropped_blocks,
             origin,
+            participants,
         } = &accepted[0];
         assert_eq!(*origin, Origin::Session);
         assert_eq!(*dropped_blocks, 0);
@@ -1005,9 +1090,27 @@ mod tests {
             Written::Whole,
             "a session whose writer never failed says so in the sidecar"
         );
+        assert_eq!(
+            participants,
+            &vec![participant],
+            "what the tracks list at the end reaches the sink"
+        );
+        let begun = tracks.begun.lock().expect("the begun sessions").clone();
+        assert_eq!(
+            begun,
+            vec![TrackSession {
+                dir: sink::tracks_dir(partial).expect("a partial names its tracks folder"),
+                started_at: *started_at,
+            }],
+            "a session that started tells the tracks where its folder is and when it began"
+        );
 
         assert_eq!(capture.starts.load(Ordering::Relaxed), 1);
         assert_eq!(capture.stops, 1);
+        assert!(
+            capture.refreshes.load(Ordering::Relaxed) > 0,
+            "a running session keeps asking capture whether its delivered rate moved"
+        );
         assert_eq!(
             capture.rebuilt,
             vec![devices("20-F4-D4-60-E4-29:input")],
@@ -1039,7 +1142,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1081,7 +1187,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1126,7 +1235,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &mut FakeTranscripts::default(),
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut FakeTranscripts::default(),
+            },
             incoming,
             &shutdown,
         );
@@ -1159,7 +1271,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &mut FakeTranscripts::default(),
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut FakeTranscripts::default(),
+            },
             incoming,
             &shutdown,
         );
@@ -1193,7 +1308,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &mut FakeTranscripts::default(),
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut FakeTranscripts::default(),
+            },
             incoming,
             &shutdown,
         );
@@ -1206,6 +1324,11 @@ mod tests {
                 .count(),
             0,
             "a capture that never started leaves neither the audio nor its start record"
+        );
+        assert_eq!(
+            capture.refreshes.load(Ordering::Relaxed),
+            0,
+            "with no session open there is no delivered rate to ask about"
         );
     }
 
@@ -1230,7 +1353,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1283,7 +1409,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1336,7 +1465,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1386,7 +1518,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1439,7 +1574,10 @@ mod tests {
             devices("BuiltInMicrophoneDevice"),
             &mut capture,
             &sink,
-            &mut FakeTranscripts::default(),
+            Alongside {
+                tracks: &FakeTracks::default(),
+                transcripts: &mut FakeTranscripts::default(),
+            },
             incoming,
             &shutdown,
         );
@@ -1472,7 +1610,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );
@@ -1518,7 +1659,10 @@ mod tests {
                     devices("BuiltInMicrophoneDevice"),
                     &mut capture,
                     &sink,
-                    &mut FakeTranscripts::default(),
+                    Alongside {
+                        tracks: &FakeTracks::default(),
+                        transcripts: &mut FakeTranscripts::default(),
+                    },
                     incoming,
                     &shutdown,
                 );

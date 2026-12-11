@@ -75,6 +75,8 @@ pub enum ActivityEvent {
     InputTaken(AudioProcess),
     InputReleased(AudioProcess),
     DevicesChanged(Devices),
+    WindowOpened { provider: &'static str },
+    WindowClosed,
     Tick,
 }
 

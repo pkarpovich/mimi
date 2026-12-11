@@ -173,7 +173,7 @@ fn run(
         tee,
     } = settings;
     let mut speech = Speech::new(tee);
-    let file = match AacFile::create(&path, sample_rate, bit_rate) {
+    let file = match AacFile::create(&path, sample_rate, CHANNELS, bit_rate) {
         Ok(file) => file,
         Err(error) => {
             errors.set(error);
@@ -520,17 +520,46 @@ impl<'a> Track<'a> {
     }
 }
 
+/// MonoFile is one participant's track: mono float samples encoded into an ADTS AAC file.
+pub struct MonoFile(AacFile);
+
+impl MonoFile {
+    /// create opens `path` for samples delivered at `sample_rate`, encoded at that same rate.
+    pub fn create(path: &Path, sample_rate: u32, bit_rate: u32) -> Result<Self, WriterError> {
+        let file = AacFile::create(path, sample_rate, 1, bit_rate)?;
+        file.set_client_format(sample_rate.into())?;
+        Ok(Self(file))
+    }
+
+    pub fn write(&self, samples: &[f32]) -> Result<(), WriterError> {
+        let Self(file) = self;
+        file.write(samples, samples.len())
+    }
+
+    /// close flushes the encoder and reports whether the file was finished cleanly.
+    pub fn close(self) -> Result<(), WriterError> {
+        let Self(file) = self;
+        file.close()
+    }
+}
+
 struct AacFile {
     file: ExtAudioFileRef,
+    channels: u32,
     bit_rate: u32,
 }
 
 impl AacFile {
-    fn create(path: &Path, sample_rate: u32, bit_rate: u32) -> Result<Self, WriterError> {
+    fn create(
+        path: &Path,
+        sample_rate: u32,
+        channels: u32,
+        bit_rate: u32,
+    ) -> Result<Self, WriterError> {
         let Some(url) = CFURL::from_file_path(path) else {
             return Err(WriterError::Path(path.display().to_string()));
         };
-        let mut format = file_format(sample_rate);
+        let mut format = file_format(sample_rate, channels);
         let mut file: ExtAudioFileRef = ptr::null_mut();
         let status = unsafe {
             ExtAudioFileCreateWithURL(
@@ -545,7 +574,11 @@ impl AacFile {
         if status != 0 {
             return Err(WriterError::Create(status));
         }
-        Ok(Self { file, bit_rate })
+        Ok(Self {
+            file,
+            channels,
+            bit_rate,
+        })
     }
 
     fn close(self) -> Result<(), WriterError> {
@@ -558,7 +591,7 @@ impl AacFile {
     }
 
     fn set_client_format(&self, sample_rate: f64) -> Result<(), WriterError> {
-        let mut format = client_stream_format(sample_rate);
+        let mut format = client_stream_format(sample_rate, self.channels);
         let status = unsafe {
             ExtAudioFileSetProperty(
                 self.file,
@@ -619,16 +652,16 @@ impl AacFile {
         Ok(())
     }
 
-    fn write(&self, stereo: &[f32], frames: usize) -> Result<(), WriterError> {
+    fn write(&self, interleaved: &[f32], frames: usize) -> Result<(), WriterError> {
         if frames == 0 {
             return Ok(());
         }
         let mut list = AudioBufferList {
             mNumberBuffers: 1,
             mBuffers: [AudioBuffer {
-                mNumberChannels: CHANNELS,
-                mDataByteSize: size_of_val(stereo) as u32,
-                mData: stereo.as_ptr().cast::<c_void>().cast_mut(),
+                mNumberChannels: self.channels,
+                mDataByteSize: size_of_val(interleaved) as u32,
+                mData: interleaved.as_ptr().cast::<c_void>().cast_mut(),
             }],
         };
         let status =
@@ -646,7 +679,7 @@ impl Drop for AacFile {
     }
 }
 
-fn file_format(sample_rate: u32) -> AudioStreamBasicDescription {
+fn file_format(sample_rate: u32, channels: u32) -> AudioStreamBasicDescription {
     AudioStreamBasicDescription {
         mSampleRate: sample_rate.into(),
         mFormatID: kAudioFormatMPEG4AAC,
@@ -654,14 +687,14 @@ fn file_format(sample_rate: u32) -> AudioStreamBasicDescription {
         mBytesPerPacket: 0,
         mFramesPerPacket: AAC_FRAMES_PER_PACKET,
         mBytesPerFrame: 0,
-        mChannelsPerFrame: CHANNELS,
+        mChannelsPerFrame: channels,
         mBitsPerChannel: 0,
         mReserved: 0,
     }
 }
 
-fn client_stream_format(sample_rate: f64) -> AudioStreamBasicDescription {
-    let bytes_per_frame = CHANNELS * size_of::<f32>() as u32;
+fn client_stream_format(sample_rate: f64, channels: u32) -> AudioStreamBasicDescription {
+    let bytes_per_frame = channels * size_of::<f32>() as u32;
     AudioStreamBasicDescription {
         mSampleRate: sample_rate,
         mFormatID: kAudioFormatLinearPCM,
@@ -669,7 +702,7 @@ fn client_stream_format(sample_rate: f64) -> AudioStreamBasicDescription {
         mBytesPerPacket: bytes_per_frame,
         mFramesPerPacket: 1,
         mBytesPerFrame: bytes_per_frame,
-        mChannelsPerFrame: CHANNELS,
+        mChannelsPerFrame: channels,
         mBitsPerChannel: 8 * size_of::<f32>() as u32,
         mReserved: 0,
     }

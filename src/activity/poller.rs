@@ -330,6 +330,7 @@ mod tests {
             for event in &incoming {
                 match event {
                     ActivityEvent::Tick | ActivityEvent::DevicesChanged(_) => {}
+                    ActivityEvent::WindowOpened { provider: _ } | ActivityEvent::WindowClosed => {}
                     ActivityEvent::InputTaken(_) | ActivityEvent::InputReleased(_) => {
                         events.push(event)
                     }
